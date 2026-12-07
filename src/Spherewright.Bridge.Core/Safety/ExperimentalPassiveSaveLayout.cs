@@ -1,4 +1,4 @@
-using System.Diagnostics;
+using System.Text;
 
 namespace Spherewright.Bridge.Core.Safety;
 
@@ -11,21 +11,19 @@ internal static class ExperimentalPassiveSaveLayout
     private const int MaximumItemsInCountedSpan = 1_000_000;
     private const int MaximumStringBytes = 4096;
 
-    internal static void RequirePassive(Stream stream, OwnedSavePrefixEvidence prefix, Stopwatch verificationTimer)
+    internal static string RequirePassive(Stream stream, OwnedSavePrefixEvidence prefix, Action checkBudget)
     {
         if (prefix.GameVersion != ExperimentalPassiveWitness.GameVersion || !prefix.MatchesExpectedIdentity)
             throw new InvalidDataException("Unsupported Passive save version or embedded identity.");
 
         // OwnedSavePrefixReader at this version already verified v7/v13/patch 23/descriptor 10.
         stream.Position = prefix.PrefixEnd;
-        using var cursor = new Cursor(stream, verificationTimer);
-        var creationTicks = cursor.ReadInt64();
-        cursor.Skip(4 * sizeof(int) + 2 * sizeof(int)); // Creation version, galaxyAlgo and galaxySeed.
-        var starCount = cursor.ReadInt32();
-        cursor.Skip(2 * sizeof(int)); // starNameLCID and playerProto.
-        var resourceMultiplier = cursor.ReadSingle();
-        if (creationTicks <= 0 || creationTicks > DateTime.MaxValue.Ticks || starCount <= 0
-            || !(resourceMultiplier > 0f) || float.IsInfinity(resourceMultiplier))
+        using var cursor = new Cursor(stream, checkBudget);
+        var descriptor = ExperimentalPassiveWitness.DescriptorFingerprint(
+            cursor.ReadInt64(), cursor.ReadInt32(), cursor.ReadInt32(), cursor.ReadInt32(), cursor.ReadInt32(),
+            cursor.ReadInt32(), cursor.ReadInt32(), cursor.ReadInt32(), cursor.ReadInt32(), cursor.ReadInt32(),
+            cursor.ReadSingle());
+        if (descriptor is null)
             throw new InvalidDataException("The saved descriptor has missing or invalid initialization evidence.");
         cursor.SkipCounted(sizeof(int)); // Themes.
         cursor.ReadBoolean(); // Achievements.
@@ -40,10 +38,11 @@ internal static class ExperimentalPassiveSaveLayout
         SkipAchievements(cursor);
         SkipPreferences(cursor);
         var effective = ReadHistoryCombatSettings(cursor);
-        cursor.CheckElapsed();
+        checkBudget();
         if (!ExperimentalPassiveWitness.IsPassivePair(peaceful,
                 configured.Aggressiveness, effective.Aggressiveness, configured.Density, effective.Density))
             throw new InvalidDataException("The saved mode does not provide both Passive values.");
+        return descriptor;
     }
 
     private static (float Aggressiveness, float Density) ReadCombatSettings(Cursor cursor)
@@ -60,6 +59,8 @@ internal static class ExperimentalPassiveSaveLayout
     {
         cursor.ExpectVersion(0);
         var count = cursor.ReadVisitCount();
+        if (count > 2)
+            throw new InvalidDataException("Too many runtime achievement payloads for this asset.");
         var seen = 0;
         for (var index = 0; index < count; index++)
         {
@@ -96,9 +97,10 @@ internal static class ExperimentalPassiveSaveLayout
     private static void SkipPreferences(Cursor cursor)
     {
         cursor.ExpectVersion(21);
-        cursor.Skip(57); // Camera transform and reform brush fields, Export IL_0014–IL_00b6.
+        cursor.Skip(56); // Camera transform and reform brush fields, Export IL_0014–IL_00b6.
+        cursor.ReadBoolean(); // Bury veins.
         cursor.SkipCounted(8); // Replicator multipliers.
-        cursor.Skip(7); // Detail flags.
+        cursor.ReadBooleans(7); // Detail flags.
         cursor.SkipCounted(4); // Tutorial flags.
         var namedAstros = cursor.ReadVisitCount();
         for (var index = 0; index < namedAstros; index++)
@@ -109,7 +111,13 @@ internal static class ExperimentalPassiveSaveLayout
         cursor.SkipCounted(8); // Pick filters.
         cursor.SkipCounted(4); // Enemy drop bans.
         cursor.SkipCounted(4); // Tracked enemy clusters.
-        cursor.Skip(45); // Upgrade/dismantle/blueprint/sandbox preferences, IL_0140–IL_0294.
+        // 45 bytes from upgradeLevel through sandbox controls, IL_0140–IL_0294.
+        cursor.Skip(8);
+        cursor.ReadBooleans(3);
+        cursor.Skip(4);
+        cursor.ReadBooleans(15);
+        cursor.Skip(12);
+        cursor.ReadBooleans(3);
 
         cursor.ExpectVersion(1); // ControlPanelFilter (first field of SaveUIControlPanelWindowPrefs).
         cursor.Skip(8); // typeFilter and astroFilter.
@@ -122,7 +130,8 @@ internal static class ExperimentalPassiveSaveLayout
         cursor.Skip(32); // Five control-panel pairing fields.
         cursor.Skip(8); // Fog monitor and goal panel.
         cursor.SkipCounted(4); // Color panel.
-        cursor.Skip(7); // Dashboard, signal-picker and mineral alert.
+        cursor.ReadBooleans(3); // Dashboard and signal-picker.
+        cursor.Skip(4); // Mineral alert.
         cursor.SkipCounted(8); // Vein highlight masks.
         cursor.SkipCounted(4); // Prebuild warning planets.
     }
@@ -143,36 +152,52 @@ internal static class ExperimentalPassiveSaveLayout
             cursor.Skip(4); // Pattern ID, independent of serialized parameter count.
             cursor.SkipCounted(8); // Parameters.
         }
-        cursor.SkipCounted(37); // Tech key, unlocked, two levels and three Int64s.
-        cursor.Skip(5); // Auto-manage flag and current tech.
+        var techRows = cursor.ReadVisitCount();
+        for (var index = 0; index < techRows; index++)
+        {
+            cursor.Skip(4); // Key.
+            cursor.ReadBoolean(); // Unlocked.
+            cursor.Skip(32); // Two levels and three Int64s.
+        }
+        cursor.ReadBoolean(); // Auto-manage.
+        cursor.Skip(4); // Current tech.
         cursor.SkipCounted(4); // Tech queue capacity and its slots.
-        cursor.Skip(234); // Fixed history fields, universeObserveLevel through dfTruceTimer.
+
+        // 234 bytes from universeObserveLevel through dfTruceTimer, IL_02a2–IL_0566.
+        // Boolean bytes start at offsets 20, 33, 34, 47, 72 and 129 within this span.
+        cursor.Skip(20);
+        cursor.ReadBoolean();
+        cursor.Skip(12);
+        cursor.ReadBooleans(2);
+        cursor.Skip(12);
+        cursor.ReadBoolean();
+        cursor.Skip(24);
+        cursor.ReadBoolean();
+        cursor.Skip(56);
+        cursor.ReadBoolean();
+        cursor.Skip(104);
         return ReadCombatSettings(cursor);
     }
 
     private sealed class Cursor : IDisposable
     {
+        private static readonly UTF8Encoding StrictUtf8 = new UTF8Encoding(false, true);
         private readonly BinaryReader _reader;
-        private readonly Stopwatch _timer;
+        private readonly Action _checkBudget;
+        private byte[]? _stringBytes;
         private readonly long _limit;
         private int _remainingVisits = MaximumRecordsToVisit;
 
-        internal Cursor(Stream stream, Stopwatch timer)
+        internal Cursor(Stream stream, Action checkBudget)
         {
             _reader = new BinaryReader(stream, System.Text.Encoding.UTF8, leaveOpen: true);
-            _timer = timer;
+            _checkBudget = checkBudget;
             _limit = Math.Min(stream.Length, MaximumPrefixBytes);
-        }
-
-        internal void CheckElapsed()
-        {
-            if (_timer.Elapsed >= TimeSpan.FromSeconds(2))
-                throw new InvalidDataException("Combined verification exceeded the two-second work budget.");
         }
 
         private void Require(long bytes)
         {
-            CheckElapsed();
+            _checkBudget();
             if (bytes < 0 || bytes > _limit - _reader.BaseStream.Position)
                 throw new InvalidDataException("The Passive layout exceeds its structural byte limit or is truncated.");
         }
@@ -189,6 +214,12 @@ internal static class ExperimentalPassiveSaveLayout
             var value = _reader.ReadByte();
             if (value > 1) throw new InvalidDataException("Invalid native Boolean.");
             return value == 1;
+        }
+
+        internal void ReadBooleans(int count)
+        {
+            for (var index = 0; index < count; index++)
+                ReadBoolean();
         }
 
         internal void ExpectVersion(int expected)
@@ -220,13 +251,31 @@ internal static class ExperimentalPassiveSaveLayout
             // BinaryWriter's 7-bit byte length; 4096 needs at most two bytes.
             Require(1);
             var first = _reader.ReadByte();
-            if (first < 128) { Skip(first); return; }
-            Require(1);
-            var second = _reader.ReadByte();
-            var length = (first & 127) | (second << 7);
-            if (second == 0 || length > MaximumStringBytes)
-                throw new InvalidDataException("Invalid Passive layout string length.");
-            Skip(length);
+            var length = (int)first;
+            if (first >= 128)
+            {
+                Require(1);
+                var second = _reader.ReadByte();
+                length = (first & 127) | (second << 7);
+                if (second == 0 || length > MaximumStringBytes)
+                    throw new InvalidDataException("Invalid Passive layout string length.");
+            }
+            Require(length);
+            if (length == 0) return;
+            _stringBytes ??= new byte[MaximumStringBytes];
+            var total = 0;
+            while (total < length)
+            {
+                _checkBudget();
+                var actual = _reader.Read(_stringBytes, total, length - total);
+                if (actual == 0) throw new EndOfStreamException();
+                total += actual;
+            }
+            try { StrictUtf8.GetCharCount(_stringBytes, 0, length); }
+            catch (DecoderFallbackException)
+            {
+                throw new InvalidDataException("Invalid Passive layout UTF-8 string.");
+            }
         }
 
         public void Dispose() => _reader.Dispose();

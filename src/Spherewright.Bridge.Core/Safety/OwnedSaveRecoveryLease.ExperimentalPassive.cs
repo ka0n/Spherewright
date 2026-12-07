@@ -4,23 +4,21 @@ namespace Spherewright.Bridge.Core.Safety;
 
 public sealed partial class OwnedSaveRecoveryLease
 {
-    /// <summary>Experimental only. The existing recovery entry points and limits are unchanged.</summary>
-    public static ExperimentalPassiveSaveLease OpenExperimentalPassive(string path, string protectedIdentity,
-        long? expectedTick = null, string? expectedContentFingerprint = null)
+    /// <summary>
+    /// Observes bounded mode evidence and full byte identity. This does not establish native save validity,
+    /// loadability or authority. Operation-specific pairing is a separate, mandatory consumer check.
+    /// </summary>
+    public static ExperimentalPassiveSaveLease OpenExperimentalPassive(string path, string protectedIdentity)
     {
         var timer = Stopwatch.StartNew();
         var lease = Open(path, protectedIdentity);
         try
         {
-            if (expectedTick.HasValue && expectedTick.Value != lease.Prefix.GameTick)
-                throw new InvalidDataException("The saved tick is stale.");
-            if (expectedContentFingerprint is not null
-                && !string.Equals(expectedContentFingerprint, lease.ContentFingerprint, StringComparison.Ordinal))
-                throw new InvalidDataException("The saved content fingerprint is stale.");
-
-            var traversal = Stopwatch.StartNew();
-            ExperimentalPassiveSaveLayout.RequirePassive(lease._stream, lease.Prefix, timer);
-            return new ExperimentalPassiveSaveLease(lease, traversal.Elapsed);
+            return ObservePassive(lease, () =>
+            {
+                if (timer.Elapsed >= TimeSpan.FromSeconds(2))
+                    throw new InvalidDataException("Combined verification exceeded the two-second work budget.");
+            });
         }
         catch
         {
@@ -29,20 +27,39 @@ public sealed partial class OwnedSaveRecoveryLease
         }
     }
 
+    private static ExperimentalPassiveSaveLease ObservePassive(OwnedSaveRecoveryLease lease, Action checkBudget)
+    {
+        var traversal = Stopwatch.StartNew();
+        var descriptor = ExperimentalPassiveSaveLayout.RequirePassive(lease._stream, lease.Prefix, checkBudget);
+        return new ExperimentalPassiveSaveLease(lease, descriptor, traversal.Elapsed);
+    }
+
     public sealed class ExperimentalPassiveSaveLease : IDisposable
     {
         private readonly OwnedSaveRecoveryLease _lease;
+        private int _disposed;
 
-        internal ExperimentalPassiveSaveLease(OwnedSaveRecoveryLease lease, TimeSpan traversalElapsed)
+        internal ExperimentalPassiveSaveLease(OwnedSaveRecoveryLease lease, string descriptorFingerprint,
+            TimeSpan traversalElapsed)
         {
             _lease = lease;
+            DescriptorFingerprint = descriptorFingerprint;
             TraversalElapsed = traversalElapsed;
         }
 
         public OwnedSavePrefixEvidence Prefix => _lease.Prefix;
         public string ContentFingerprint => _lease.ContentFingerprint;
+        public string DescriptorFingerprint { get; }
+        public string Layout => ExperimentalPassiveWitness.Layout;
         public TimeSpan TraversalElapsed { get; }
         public bool MatchesEmbeddedIdentity(string identity) => _lease.MatchesEmbeddedIdentity(identity);
-        public void Dispose() => _lease.Dispose();
+        internal bool IsHeldFor(string protectedIdentity) =>
+            System.Threading.Volatile.Read(ref _disposed) == 0 && _lease.IsBoundToIdentity(protectedIdentity);
+
+        public void Dispose()
+        {
+            if (System.Threading.Interlocked.Exchange(ref _disposed, 1) == 0)
+                _lease.Dispose();
+        }
     }
 }
