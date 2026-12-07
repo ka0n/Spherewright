@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Security.Cryptography;
 
 namespace Spherewright.Bridge.Core.Safety;
 
@@ -32,6 +33,49 @@ public sealed partial class OwnedSaveRecoveryLease
         var traversal = Stopwatch.StartNew();
         var descriptor = ExperimentalPassiveSaveLayout.RequirePassive(lease._stream, lease.Prefix, checkBudget);
         return new ExperimentalPassiveSaveLease(lease, descriptor, traversal.Elapsed);
+    }
+
+    // The Windows slot guard is retained by the worker. The caller still owns stream until this
+    // succeeds, then the returned save lease owns it. Both passes run on the supplied file object.
+    internal static ExperimentalPassiveSaveLease VerifyExperimentalPassiveFile(FileStream stream, long length,
+        DateTimeOffset writtenAt, ExperimentalPassiveOperation operation, Action checkBudget, Action<long> reportHashed)
+    {
+        checkBudget();
+        var prefix = OwnedSavePrefixReader.Read(stream, operation.ProtectedIdentity);
+        if (prefix.FileLength != length)
+            throw new InvalidDataException("The candidate size changed before verification.");
+
+        var traversal = Stopwatch.StartNew();
+        var descriptor = ExperimentalPassiveSaveLayout.RequirePassive(stream, prefix, checkBudget);
+        var traversalElapsed = traversal.Elapsed;
+
+        stream.Position = 0;
+        var buffer = new byte[ExperimentalPassiveVerificationWorker.HashBufferBytes];
+        using var hash = SHA256.Create();
+        long total = 0;
+        while (true)
+        {
+            checkBudget();
+            var count = stream.Read(buffer, 0, buffer.Length);
+            checkBudget();
+            if (count == 0) break;
+            total += count;
+            if (total > length)
+                throw new InvalidDataException("The verification file grew past its reserved byte budget.");
+            hash.TransformBlock(buffer, 0, count, buffer, 0);
+            reportHashed(total);
+        }
+
+        hash.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
+        if (total != length || stream.Length != length)
+            throw new InvalidDataException("The verification file size changed.");
+        checkBudget();
+        var lease = new OwnedSaveRecoveryLease(stream, prefix, writtenAt,
+            BitConverter.ToString(hash.Hash!).Replace("-", string.Empty), operation.ProtectedIdentity);
+        var witness = new ExperimentalPassiveSaveLease(lease, descriptor, traversalElapsed);
+        if (!operation.MatchesCandidate(witness))
+            throw new InvalidDataException("The saved descriptor, tick, Sandbox flag or fingerprint did not match the operation.");
+        return witness;
     }
 
     public sealed class ExperimentalPassiveSaveLease : IDisposable
