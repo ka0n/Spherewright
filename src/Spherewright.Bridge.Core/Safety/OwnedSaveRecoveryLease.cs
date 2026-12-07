@@ -4,7 +4,7 @@ using System.Security.Cryptography;
 namespace Spherewright.Bridge.Core.Safety;
 
 /// <summary>A caller-selected fixed-slot file is held read-only through native asynchronous loading.</summary>
-public sealed class OwnedSaveRecoveryLease : IDisposable
+public sealed partial class OwnedSaveRecoveryLease : IDisposable
 {
     public const long MaximumFileBytes = 64L * 1024 * 1024;
     private readonly FileStream _stream;
