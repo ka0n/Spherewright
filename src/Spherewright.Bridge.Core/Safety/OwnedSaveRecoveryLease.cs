@@ -10,7 +10,7 @@ public sealed class OwnedSaveRecoveryLease : IDisposable
     private readonly FileStream _stream;
     private readonly string _protectedIdentity;
 
-    private OwnedSaveRecoveryLease(FileStream stream, OwnedSavePrefixEvidence prefix,
+    internal OwnedSaveRecoveryLease(FileStream stream, OwnedSavePrefixEvidence prefix,
         DateTimeOffset writtenAtUtc, string contentHash, string protectedIdentity)
     {
         _stream = stream;
