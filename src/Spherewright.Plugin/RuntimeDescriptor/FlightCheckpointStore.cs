@@ -39,9 +39,10 @@ internal sealed partial class FlightCheckpointStore
         _bridgeInstanceId = bridgeInstanceId;
         _gameVersion = gameVersion;
         _logger = logger;
+        InitializePendingCreation(handoffDirectory);
         _currentTicket = ReadFromDisk();
         ReadVoyagerJourneyFromDisk();
-        RetireIfCoveredByNewerPrimarySave();
+        if (!HasPendingCreation) RetireIfCoveredByNewerPrimarySave();
         _logger.LogInfo("Spherewright initialized the protected reusable flight-checkpoint store");
     }
 
@@ -52,7 +53,7 @@ internal sealed partial class FlightCheckpointStore
         return Path.Combine(pluginDirectory, "runtime-handoff");
     }
 
-    public FlightCheckpointTicket? CurrentTicket => IsReloadEligible(_currentTicket)
+    public FlightCheckpointTicket? CurrentTicket => !HasPendingCreation && IsReloadEligible(_currentTicket)
         ? _currentTicket
         : null;
 
@@ -189,13 +190,18 @@ internal sealed partial class FlightCheckpointStore
             return false;
         }
 
+        BindAttempt(ticket, actionId, gameTick);
+        return TryPersistLifecycle(ticket, "start the bound flight attempt", out rejection);
+    }
+
+    private static void BindAttempt(FlightCheckpointTicket ticket, string actionId, long gameTick)
+    {
         ticket.LifecycleState = FlightCheckpointLifecycleStates.Active;
         ticket.LastAttemptActionId = actionId;
         ticket.LastAttemptStartedAtGameTick = gameTick;
         ticket.NativeLaunchArmed = false;
         ticket.RecoveryRequiredAtGameTick = null;
         ticket.SuccessfulFlightAtGameTick = null;
-        return TryPersistLifecycle(ticket, "start the bound flight attempt", out rejection);
     }
 
     public bool TryMarkRecoveryRequired(
@@ -308,6 +314,12 @@ internal sealed partial class FlightCheckpointStore
         if (string.IsNullOrWhiteSpace(reloadToken))
         {
             rejection = "A flight-checkpoint reload token is required.";
+            return false;
+        }
+
+        if (HasPendingCreation)
+        {
+            rejection = PendingCreationBlockerMessage;
             return false;
         }
 
@@ -531,7 +543,7 @@ internal sealed partial class FlightCheckpointStore
 
     // Both prepare and commit reach this fresh native comparison. A constructor-only
     // check would miss a normal primary save made after a failed flight in this process.
-    private bool TryValidatePrimaryCoverage(FlightCheckpointTicket ticket, out string rejection)
+    private bool TryValidatePrimaryCoverage(FlightCheckpointTicket ticket, out string rejection, bool retireSuperseded = true)
     {
         rejection = string.Empty;
         try
@@ -548,6 +560,9 @@ internal sealed partial class FlightCheckpointStore
                 return true;
             }
 
+            rejection = "A newer exact primary save covers progress after this flight checkpoint; rollback is forbidden.";
+            if (!retireSuperseded) return false;
+
             ticket.LifecycleState = FlightCheckpointLifecycleStates.Retired;
             ticket.RetiredAtGameTick = header.gameTick;
             ticket.RetiredAtUtc = DateTimeOffset.UtcNow;
@@ -559,7 +574,6 @@ internal sealed partial class FlightCheckpointStore
                 _logger.LogInfo("Spherewright retired a flight checkpoint whose exact primary save already covered a newer timeline");
             }
 
-            rejection = "A newer exact primary save covers progress after this flight checkpoint; rollback is forbidden.";
             return false;
         }
         catch (Exception exception) when (

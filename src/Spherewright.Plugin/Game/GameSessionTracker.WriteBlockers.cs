@@ -1,6 +1,7 @@
 using Spherewright.Contracts.Errors;
 using Spherewright.Contracts.Sessions;
 using Spherewright.Bridge.Core.Safety;
+using Spherewright.Plugin.RuntimeDescriptor;
 
 namespace Spherewright.Plugin.Game;
 
@@ -20,6 +21,12 @@ internal sealed partial class GameSessionTracker
             {
                 Code = BridgeErrorCodes.ServerBusy,
                 Message = "The original checkpoint reload is unresolved; poll its exact action before any new write."
+            });
+        if (_flightCheckpoints.HasPendingCreation)
+            blockers.Add(new WriteBlocker
+            {
+                Code = BridgeErrorCodes.ServerBusy,
+                Message = FlightCheckpointStore.PendingCreationBlockerMessage,
             });
         if (CheckpointReturnHandoffPending)
             blockers.Add(new WriteBlocker

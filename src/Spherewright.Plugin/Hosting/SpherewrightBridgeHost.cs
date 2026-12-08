@@ -268,6 +268,7 @@ internal sealed class SpherewrightBridgeHost : IDisposable
 
     public void Dispose()
     {
+        _normalActionCoordinator.CancelPendingFlightCheckpointOnMainThread();
         StopVoyagerLocalPrePlayerControl();
         StopVoyagerNativeControl();
         if (_gameEndHooked)
@@ -325,6 +326,7 @@ internal sealed class SpherewrightBridgeHost : IDisposable
 
     private void OnNativeGameEnded()
     {
+        _normalActionCoordinator.CancelPendingFlightCheckpointOnMainThread();
         StopVoyagerLocalPrePlayerControl();
         StopVoyagerNativeControl();
     }

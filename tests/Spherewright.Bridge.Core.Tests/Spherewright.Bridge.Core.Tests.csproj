@@ -41,6 +41,7 @@
     <Compile Include="..\..\src\Spherewright.Plugin\Game\NativeLoadCompletionSubscription.cs" Link="PluginGame\NativeLoadCompletionSubscription.cs" />
     <Compile Include="..\..\src\Spherewright.Plugin\Game\FlightCheckpointReloadCoordinator.cs" Link="PluginGame\FlightCheckpointReloadCoordinator.cs" />
     <Compile Include="..\..\src\Spherewright.Plugin\Game\NormalGameActionCoordinator.FlightStart.cs" Link="PluginGame\NormalGameActionCoordinator.FlightStart.cs" />
+    <Compile Include="..\..\src\Spherewright.Plugin\Game\NormalGameActionCoordinator.FreshFlightCheckpoint.cs" Link="PluginGame\NormalGameActionCoordinator.FreshFlightCheckpoint.cs" />
     <Compile Include="..\..\src\Spherewright.Plugin\Game\NormalGameActionCoordinator.VoyagerRemoteIdleGuard.cs" Link="PluginGame\NormalGameActionCoordinator.VoyagerRemoteIdleGuard.cs" />
     <Compile Include="..\..\src\Spherewright.Plugin\Game\NormalGameActionCoordinator.FailedLandingAdmission.cs" Link="PluginGame\NormalGameActionCoordinator.FailedLandingAdmission.cs" />
     <Compile Include="..\..\src\Spherewright.Plugin\Game\NormalGameActionCoordinator.VoyagerIdleReconciliation.cs" Link="PluginGame\NormalGameActionCoordinator.VoyagerIdleReconciliation.cs" />
@@ -73,6 +74,7 @@
     <Compile Include="..\..\src\Spherewright.Plugin\RuntimeDescriptor\OwnedWorldResumeTicketStore.LiveSurfaceJournal.cs" Link="PluginRuntimeDescriptor\OwnedWorldResumeTicketStore.LiveSurfaceJournal.cs" />
     <Compile Include="..\..\src\Spherewright.Plugin\RuntimeDescriptor\OwnedWorldResumeTicketStore.SavedFileAccess.cs" Link="PluginRuntimeDescriptor\OwnedWorldResumeTicketStore.SavedFileAccess.cs" />
     <Compile Include="..\..\src\Spherewright.Plugin\RuntimeDescriptor\FlightCheckpointStore.cs" Link="PluginRuntimeDescriptor\FlightCheckpointStore.cs" />
+    <Compile Include="..\..\src\Spherewright.Plugin\RuntimeDescriptor\FlightCheckpointStore.Creation.cs" Link="PluginRuntimeDescriptor\FlightCheckpointStore.Creation.cs" />
     <Compile Include="..\..\src\Spherewright.Plugin\RuntimeDescriptor\FlightCheckpointStore.Voyager.cs" Link="PluginRuntimeDescriptor\FlightCheckpointStore.Voyager.cs" />
     <Compile Include="..\..\src\Spherewright.Plugin\RuntimeDescriptor\FlightCheckpointStore.SameSessionSurface.cs" Link="PluginRuntimeDescriptor\FlightCheckpointStore.SameSessionSurface.cs" />
     <Compile Include="..\..\src\Spherewright.Plugin\RuntimeDescriptor\FlightCheckpointStore.StoppedSpaceReturn.cs" Link="PluginRuntimeDescriptor\FlightCheckpointStore.StoppedSpaceReturn.cs" />

@@ -664,6 +664,7 @@ internal sealed partial class NormalGameActionCoordinator
             IdempotencyKey = request.IdempotencyKey,
             State = NormalActionStates.Executing,
             StartedAtGameTick = GameMain.gameTick,
+            PreparedExpiresAtUtc = prepared.ExpiresAtUtc,
             BeforeStateHash = plan.ExpectedStateHash,
             TargetObjectId = plan.DestinationPlanetId > 0
                 ? plan.DestinationPlanetId
@@ -715,18 +716,30 @@ internal sealed partial class NormalGameActionCoordinator
         }
         catch (Exception exception)
         {
-            action.State = NormalActionStates.OutcomeUnknown;
-            action.Terminal = true;
-            action.Message = $"The action start outcome could not be proven after {exception.GetType().Name}.";
-            action.OriginalOutcomeMessage = action.Message;
-            action.CompletedAtGameTick = GameMain.gameTick;
-            _sessions.QuarantineWritesOnMainThread(action.ActionId, action.Message);
-            // Freeze the actual debit at the quarantine boundary. A later result
-            // snapshot may observe inventory, but cannot replace retained proof.
-            action.AfterInventory = CaptureInventory(GameMain.mainPlayer);
+            RecordActionStartOutcomeUnknownOnMainThread(action, exception);
         }
 
         return GameCallResult<NormalActionCommitResult>.Succeeded(CreateCommitResult(action, false));
+    }
+
+    private void RecordActionStartOutcomeUnknownOnMainThread(ActionRecord action, Exception exception)
+    {
+        action.State = NormalActionStates.OutcomeUnknown;
+        action.Terminal = true;
+        action.Message = $"The action start outcome could not be proven after {exception.GetType().Name}.";
+        action.OriginalOutcomeMessage = action.Message;
+        action.CompletedAtGameTick = GameMain.gameTick;
+        _sessions.QuarantineWritesOnMainThread(action.ActionId, action.Message);
+        // Freeze the actual debit at the quarantine boundary. A later result
+        // snapshot may observe inventory, but cannot replace retained proof.
+        action.AfterInventory = CaptureInventory(GameMain.mainPlayer);
+    }
+
+    public void CancelPendingFlightCheckpointOnMainThread()
+    {
+        foreach (var action in _actions.ActiveValues.ToArray())
+            if (action.PendingCheckpoint is { } pending)
+                CancelFreshFlightCheckpoint(action, pending, "The original checkpoint verification was cancelled by the game lifecycle.");
     }
 
     public void UpdateOnMainThread()
@@ -1080,6 +1093,12 @@ internal sealed partial class NormalGameActionCoordinator
 
     private void UpdateActionOnMainThread(ActionRecord action)
     {
+        if (action.PendingCheckpoint is { } pending)
+        {
+            CompleteFreshFlightCheckpointOnMainThread(action, pending);
+            return;
+        }
+
         if (action.Plan.NativeNavigation is not null)
         {
             if (!action.Terminal) UpdateNativeNavigation(action);
@@ -2686,6 +2705,8 @@ internal sealed partial class NormalGameActionCoordinator
         public bool FlightAscentInputOwned { get; set; }
         public float FlightOriginalVerticalInput { get; set; }
         public float FlightOriginalForwardInput { get; set; }
+        public DateTimeOffset PreparedExpiresAtUtc { get; set; }
+        public PendingFlightCheckpoint? PendingCheckpoint { get; set; }
         public string? FlightCheckpointId { get; set; }
         public string? FlightCheckpointReloadToken { get; set; }
         public long? FlightCheckpointGameTick { get; set; }

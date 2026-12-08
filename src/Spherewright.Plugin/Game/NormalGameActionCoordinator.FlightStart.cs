@@ -60,11 +60,15 @@ internal sealed partial class NormalGameActionCoordinator
 
     private void StartInterplanetaryFlightOnMainThread(ActionRecord action)
     {
-        if (!EnsureFlightCheckpointOnMainThread(action)) return;
+        if (!TryBindReusableFlightCheckpoint(action))
+        {
+            if (action.Plan.GasAtmosphereMode is null && TryStartFreshFlightCheckpointOnMainThread(action)) return;
+            if (!CreateSynchronousFlightCheckpointOnMainThread(action)) return;
+        }
         LaunchInterplanetaryFlightFromBoundCheckpointOnMainThread(action);
     }
 
-    // Both flight modes enter here only after one completed checkpoint ensure.
+    // Existing reuse, atmosphere and Voyager paths retain their synchronous admission.
     // A fresh ticket is bound before commit increments the session revision;
     // recovered/reused tickets retain the existing tracker reuse rules.
     private void LaunchInterplanetaryFlightFromBoundCheckpointOnMainThread(ActionRecord action)
@@ -108,6 +112,11 @@ internal sealed partial class NormalGameActionCoordinator
             return;
         }
 
+        EnterAdmittedInterplanetaryFlightOnMainThread(action);
+    }
+
+    private void EnterAdmittedInterplanetaryFlightOnMainThread(ActionRecord action)
+    {
         var player = GameMain.mainPlayer;
         action.FlightBestDistance = action.Plan.EstimatedDistance;
         action.FlightBestDistanceAtGameTick = GameMain.gameTick;
@@ -136,7 +145,10 @@ internal sealed partial class NormalGameActionCoordinator
             : $"A separate pre-flight checkpoint was confirmed at tick {action.FlightCheckpointGameTick}; DSP then accepted native launch toward planet {action.Plan.DestinationPlanetId}.";
     }
 
-    private bool EnsureFlightCheckpointOnMainThread(ActionRecord action)
+    private bool EnsureFlightCheckpointOnMainThread(ActionRecord action) =>
+        TryBindReusableFlightCheckpoint(action) || CreateSynchronousFlightCheckpointOnMainThread(action);
+
+    private bool TryBindReusableFlightCheckpoint(ActionRecord action)
     {
         var existing = _flightCheckpoints.CurrentTicket;
         if (existing is not null
@@ -149,7 +161,11 @@ internal sealed partial class NormalGameActionCoordinator
             BindFlightCheckpoint(action, existing);
             return true;
         }
+        return false;
+    }
 
+    private bool CreateSynchronousFlightCheckpointOnMainThread(ActionRecord action)
+    {
         var session = _sessions.CaptureOnMainThread();
         if (!session.OwnedBySpherewright
             || string.IsNullOrWhiteSpace(session.SessionId)

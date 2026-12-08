@@ -14,7 +14,7 @@ namespace Spherewright.Bridge.Core.Tests;
 // Native saves/launch/adoption are substitutes: this does not prove live flight,
 // a real failed-flight recovery, Unity callbacks or Windows ACLs.
 [Collection("Owned resume native substitutes")]
-public sealed class FlightStartCoordinatorIntegrationTests
+public sealed partial class FlightStartCoordinatorIntegrationTests
 {
     [Fact]
     public void PlannedSurfaceWorkIsPersistedWithoutExtendingTheOutboundFlightController()
@@ -96,12 +96,14 @@ public sealed class FlightStartCoordinatorIntegrationTests
     [InlineData(null, 1)]
     [InlineData(InterplanetaryGasFlightModes.Arrival, 1)]
     [InlineData(InterplanetaryGasFlightModes.Departure, 0)]
-    public void FreshSameStarStartUsesOneCheckpointAndRetainsGasFlyOnDeparture(string? gasMode, int nativeEntries)
+    public async Task FreshSameStarStartUsesOneCheckpointAndRetainsGasFlyOnDeparture(string? gasMode, int nativeEntries)
     {
         using var f = new Fixture(sameStar: true);
         f.Action.Plan.GasAtmosphereMode = gasMode;
 
         f.Coordinator.StartSameStarForTest(f.Action);
+        if (f.Coordinator.PendingRequestForTest(f.Action) is { } pending)
+            await AwaitFreshDeparture(f, pending);
 
         Assert.Equal(1, GameSave.FlightStartSaveCalls);
         Assert.Equal(nativeEntries, f.Coordinator.NativeFlightEntries);
@@ -282,6 +284,7 @@ public sealed class FlightStartCoordinatorIntegrationTests
         private readonly int _previousDispatches = DSPGame.DispatchCalls;
         internal readonly string Root = Path.Combine(Path.GetTempPath(), "spherewright-flight-start-" + Guid.NewGuid().ToString("N"));
         internal string Handoff => Path.Combine(Root, "handoff");
+        internal string PendingPath => Path.Combine(Handoff, "flight-checkpoint-creation.pending.json");
         internal FlightCheckpointStore Store { get; }
         internal GameSessionTracker Sessions { get; } = new();
         internal NormalGameActionCoordinator Coordinator { get; }
@@ -308,6 +311,7 @@ public sealed class FlightStartCoordinatorIntegrationTests
             Sessions.Snapshot.OwnedBySpherewright = Sessions.Snapshot.GameLoaded = Sessions.Snapshot.WritesAllowed = true;
             Sessions.Snapshot.LocalPlanetId = GameMain.localPlanet.id;
             Sessions.Snapshot.GameVersion = "0.10.35.29151";
+            Sessions.Snapshot.PeacefulMode = PeacefulModeStates.ConfirmedPeaceful;
             Sessions.Snapshot.GameTick = 200;
             WriteSave(Identity, 80);
             var journeyId = sameStar ? null : Guid.NewGuid().ToString("D");
@@ -362,13 +366,23 @@ public sealed class FlightStartCoordinatorIntegrationTests
         internal FlightCheckpointTicket ReadDurableTicket() => PluginJson.Deserialize<FlightCheckpointTicket>(
             File.ReadAllText(Path.Combine(Handoff, "flight-checkpoint.json")))!;
 
-        internal void WriteSave(string name, long tick)
+        internal void WriteSave(string name, long tick, string identity = Identity, int versionBuild = 29151,
+            bool peaceful = true, long length = 0)
         {
-            using var prefix = OwnedSavePrefixReaderTests.Fixture(identity: Identity, patch: 23,
-                versionPatch: 35, versionBuild: 29151, gameDescVersion: 10);
-            File.WriteAllBytes(GameSave.SavePath(name), prefix.ToArray());
-            using var stream = new FileStream(GameSave.SavePath(name), FileMode.Open, FileAccess.Write);
-            stream.Position = 36; using var writer = new BinaryWriter(stream); writer.Write(tick);
+            using var prefix = OwnedSavePrefixReaderTests.Fixture(identity: identity, patch: 23,
+                versionPatch: 35, versionBuild: versionBuild, gameDescVersion: 10);
+            using var stream = new FileStream(GameSave.SavePath(name), FileMode.Create, FileAccess.Write);
+            prefix.CopyTo(stream);
+            if (length > 0) stream.SetLength(length);
+            using var writer = new BinaryWriter(stream);
+            stream.Position = 6; writer.Write(stream.Length);
+            stream.Position = 19; writer.Write(peaceful);
+            stream.Position = 36; writer.Write(tick);
+            if (length > 0)
+            {
+                stream.Position = length - 1;
+                writer.Write((byte)81);
+            }
         }
 
         public void Dispose()

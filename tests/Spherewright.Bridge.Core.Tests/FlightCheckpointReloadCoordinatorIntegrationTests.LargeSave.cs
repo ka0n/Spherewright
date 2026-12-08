@@ -325,7 +325,7 @@ public sealed partial class FlightCheckpointReloadCoordinatorIntegrationTests
         Assert.Equal(0, DSPGame.DispatchCalls);
         Assert.False(fixture.ReadDurableTicket().ReloadPending);
         using (File.Open(originalPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
-        var reinitialized = fixture.NewAsyncCoordinator(() => Interlocked.Increment(ref hashes));
+        var reinitialized = fixture.NewAsyncCoordinator(() => Interlocked.Increment(ref hashes), store: fixture.ReopenStore());
         Assert.True((await Pump(dispatcher, reinitialized.PrepareAsync(
             dispatcher, fixture.PrepareRequest(), ReloadTimeout, CancellationToken.None))).Success);
     }

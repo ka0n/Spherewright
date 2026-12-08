@@ -1,5 +1,6 @@
 using Spherewright.Bridge.Core.Safety;
 using Spherewright.Contracts.Sessions;
+using Spherewright.Plugin.RuntimeDescriptor;
 
 namespace Spherewright.Plugin.Game;
 
@@ -8,6 +9,11 @@ internal sealed partial class GameSessionTracker
     public bool TrySaveOwnedWorldNowOnMainThread(out string? error, PausedOwnedSaveBinding? preservation = null)
     {
         error = null;
+        if (_flightCheckpoints.HasPendingCreation)
+        {
+            error = FlightCheckpointStore.PendingCreationBlockerMessage;
+            return false;
+        }
         if (preservation is not null && !ValidatePausedOwnedSave(preservation, out error)) return false;
         if (preservation is null && !RemoteResumeAllowsPrimaryResave())
         { error = "remote_resume_strict_idle_admission_pending_or_unproved"; return false; }

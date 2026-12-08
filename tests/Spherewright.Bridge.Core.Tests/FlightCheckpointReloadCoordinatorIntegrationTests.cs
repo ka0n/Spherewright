@@ -546,8 +546,9 @@ public sealed partial class FlightCheckpointReloadCoordinatorIntegrationTests
             return changed;
         }
 
-        internal FlightCheckpointReloadCoordinator NewAsyncCoordinator(Action hashStarted, int planLifetimeSeconds = 60) =>
-            new(true, planLifetimeSeconds, 30, 32, Sessions, Store, NormalActions,
+        internal FlightCheckpointReloadCoordinator NewAsyncCoordinator(Action hashStarted, int planLifetimeSeconds = 60,
+            FlightCheckpointStore? store = null) =>
+            new(true, planLifetimeSeconds, 30, 32, Sessions, store ?? Store, NormalActions,
                 root => new LargeSaveVerificationWorker(root, FlightCheckpointStore.GeneratedCheckpointPrefix, hashStarted));
 
         internal void SetSyntheticCheckpointEvidence(long length, string variant = "")

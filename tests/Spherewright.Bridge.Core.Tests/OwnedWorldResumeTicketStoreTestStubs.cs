@@ -34,8 +34,11 @@ namespace Spherewright.Plugin.Security
             Directory.CreateDirectory(path);
         }
 
+        internal static Action<string, byte[]>? BeforeSecureWrite;
+
         public static void WriteSecureNewFile(string path, byte[] content)
         {
+            BeforeSecureWrite?.Invoke(path, content);
             var directory = Path.GetDirectoryName(path)
                 ?? throw new ArgumentException("A parent directory is required.", nameof(path));
             if (File.Exists(Path.Combine(directory, ".test-only-fail-secure-write")))

@@ -1,4 +1,7 @@
+using Spherewright.Bridge.Core.Safety;
 using Spherewright.Contracts.Actions;
+using Spherewright.Contracts.Errors;
+using Spherewright.Contracts.Sessions;
 using Spherewright.Contracts.Celestial;
 using Spherewright.Plugin.RuntimeDescriptor;
 
@@ -37,10 +40,10 @@ internal sealed partial class GameSessionTracker
     internal bool FlightStartLoadedFromCheckpoint;
     internal Action<FlightCheckpointTicket>? AfterFlightStartCheckpointMarked;
 
-    internal void MarkCurrentSessionFlightCheckpoint(FlightCheckpointTicket ticket)
+    internal void MarkCurrentSessionFlightCheckpoint(FlightCheckpointTicket ticket, bool afterActionStart = false)
     {
         if (!IsCurrentSessionOwned || Snapshot.SessionId != ticket.SourceSessionId
-            || Snapshot.SaveName != ticket.OwnedSaveName || Snapshot.Revision != ticket.SourceRevision
+            || Snapshot.SaveName != ticket.OwnedSaveName || Snapshot.Revision != ticket.SourceRevision + (afterActionStart ? 1 : 0)
             || GameMain.localPlanet.id != ticket.OriginPlanetId || GameMain.gameTick < ticket.SavedGameTick)
             throw new InvalidOperationException("Synthetic session does not match the completed checkpoint.");
         FlightStartCheckpointId = ticket.CheckpointId;
@@ -72,7 +75,50 @@ internal sealed partial class NormalGameActionCoordinator
     internal NormalGameActionCoordinator(FlightCheckpointStore store, GameSessionTracker sessions)
     { _flightCheckpoints = store; _sessions = sessions; }
     internal void StartVoyagerForTest(ActionRecord action) => StartVoyagerFlightOnMainThread(action);
-    internal void StartSameStarForTest(ActionRecord action) => StartInterplanetaryFlightOnMainThread(action);
+    private readonly IdempotencyCache<ActionRecord> _flightStartReplay = new(8, TimeSpan.FromMinutes(1));
+    internal Func<BridgeError?>? RevalidateDepartureForTest;
+    internal ActionRecord StartSameStarForTest(ActionRecord action)
+    {
+        if (_flightStartReplay.TryGet(action.SessionId, action.IdempotencyKey, "flight-start", out var replay, out _))
+            return replay!;
+        if (_flightCheckpoints.HasPendingCreation)
+            throw new InvalidOperationException(FlightCheckpointStore.PendingCreationBlockerMessage);
+        if (!_flightStartReplay.TryAdd(action.SessionId, action.IdempotencyKey, "flight-start", action))
+            throw new InvalidOperationException("Synthetic idempotency registration failed.");
+        StartInterplanetaryFlightOnMainThread(action);
+        _sessions.Snapshot.Revision++;
+        return action;
+    }
+    internal LargeSaveVerificationWorker.Request? PendingRequestForTest(ActionRecord action) => action.PendingCheckpoint?.Request;
+    internal void PumpDepartureForTest(ActionRecord action)
+    {
+        if (action.PendingCheckpoint is not { } pending) return;
+        _sessions.Snapshot.WriteBlockers.Add(new WriteBlocker
+        {
+            Code = BridgeErrorCodes.ServerBusy,
+            Message = FlightCheckpointStore.PendingCreationBlockerMessage,
+        });
+        try { CompleteFreshFlightCheckpointOnMainThread(action, pending); }
+        finally { _sessions.Snapshot.WriteBlockers.RemoveAt(_sessions.Snapshot.WriteBlockers.Count - 1); }
+    }
+    internal static void CancelDepartureForTest(ActionRecord action)
+    {
+        if (action.PendingCheckpoint is { } pending)
+            CancelFreshFlightCheckpoint(action, pending, "Synthetic game lifecycle cancellation.");
+    }
+    internal static void ExpireDepartureForTest(ActionRecord action)
+    {
+        var pending = action.PendingCheckpoint!;
+        action.PendingCheckpoint = new PendingFlightCheckpoint(pending.Creation, pending.Request, DateTimeOffset.MinValue);
+    }
+    private BridgeError? RevalidateInterplanetaryFlightPlanOnMainThread(NormalActionPlanPayload plan) =>
+        RevalidateDepartureForTest?.Invoke();
+    private void RecordActionStartOutcomeUnknownOnMainThread(ActionRecord action, Exception exception)
+    {
+        action.State = NormalActionStates.OutcomeUnknown;
+        action.Terminal = true;
+        action.OriginalOutcomeMessage = exception.GetType().Name;
+    }
     internal void LaunchBoundForTest(ActionRecord action) => LaunchInterplanetaryFlightFromBoundCheckpointOnMainThread(action);
     private void InitializeVoyagerFlightNavigationOnMainThread(ActionRecord action) => action.VoyagerPhase = "checkpoint";
     private void CaptureVoyagerReadback(ActionRecord action) { }
@@ -85,6 +131,10 @@ internal sealed partial class NormalGameActionCoordinator
     internal sealed class ActionRecord
     {
         internal string ActionId = Guid.NewGuid().ToString("D");
+        internal string IdempotencyKey = Guid.NewGuid().ToString("D");
+        internal DateTimeOffset PreparedExpiresAtUtc = DateTimeOffset.UtcNow.AddSeconds(25);
+        internal PendingFlightCheckpoint? PendingCheckpoint;
+        internal string? OriginalOutcomeMessage;
         internal string SessionId = string.Empty;
         internal int PlanetId;
         internal string State = NormalActionStates.Executing;

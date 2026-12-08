@@ -18,9 +18,7 @@ internal sealed class FlightCheckpointReloadCoordinator
     private readonly GameSessionTracker _sessions;
     private readonly FlightCheckpointStore _tickets;
     private readonly NormalGameActionCoordinator _normalActions;
-    private readonly Func<string, LargeSaveVerificationWorker> _createVerifier;
-    private LargeSaveVerificationWorker? _verifier;
-    private string? _verificationRoot;
+    private readonly Func<string, LargeSaveVerificationWorker>? _createVerifier;
     private readonly PreparedPlanStore<ReloadPlanPayload> _plans;
     private readonly IdempotencyCache<FlightCheckpointReloadResult> _idempotency;
     private readonly Dictionary<string, ReloadAction> _actions =
@@ -40,8 +38,7 @@ internal sealed class FlightCheckpointReloadCoordinator
         _sessions = sessions;
         _tickets = tickets;
         _normalActions = normalActions;
-        _createVerifier = createVerifier ?? (root =>
-            LargeSaveVerificationWorker.ForGeneratedSlots(root, FlightCheckpointStore.GeneratedCheckpointPrefix));
+        _createVerifier = createVerifier;
         _plans = new PreparedPlanStore<ReloadPlanPayload>(TimeSpan.FromSeconds(planLifetimeSeconds), 4);
         _idempotency = new IdempotencyCache<FlightCheckpointReloadResult>(
             idempotencyCapacity,
@@ -188,22 +185,15 @@ internal sealed class FlightCheckpointReloadCoordinator
         var slot = Path.GetFileName(path);
         if (slot != ticket.CheckpointSaveName + ".dsv") return null;
         var root = Path.GetDirectoryName(path)!;
-        if (_verifier is null)
-        {
-            try { _verifier = _createVerifier(root); }
-            catch (Exception exception) when (exception is ArgumentException || exception is NotSupportedException)
-            {
-                return null; // Keep the existing bounded reader on unsupported roots and platforms.
-            }
-            _verificationRoot = root;
-        }
-        if (!string.Equals(root, _verificationRoot, StringComparison.OrdinalIgnoreCase))
+        var worker = _tickets.GetCheckpointVerifier(root, out var rootChanged, _createVerifier);
+        if (rootChanged)
             return GameCallResult<CheckpointVerification>.Failed(BridgeError.Create(BridgeErrorCodes.StaleState,
                 "The checkpoint save root changed after verifier initialization.", false,
                 "Reconcile any outstanding requests and reinitialize the checkpoint coordinator before using the changed root."));
+        if (worker is null) return null;
 
         return GameCallResult<CheckpointVerification>.Succeeded(
-            new CheckpointVerification(_verifier, slot, ticket, VerificationBinding(ticket, path, _sessions.CaptureOnMainThread())));
+            new CheckpointVerification(worker, slot, ticket, VerificationBinding(ticket, path, _sessions.CaptureOnMainThread())));
     }
 
     private string VerificationBinding(FlightCheckpointTicket ticket, string path, SessionState session)

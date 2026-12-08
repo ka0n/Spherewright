@@ -1052,13 +1052,13 @@ internal sealed partial class GameSessionTracker : IDisposable
         _flightCheckpointLeaseAcquiredAtUtc = default;
     }
 
-    public void MarkCurrentSessionFlightCheckpoint(FlightCheckpointTicket ticket)
+    public void MarkCurrentSessionFlightCheckpoint(FlightCheckpointTicket ticket, bool afterActionStart = false)
     {
         if (ticket is null
             || !IsCurrentSessionOwned
             || !string.Equals(_sessionId, ticket.SourceSessionId, StringComparison.Ordinal)
             || !string.Equals(_ownedSaveName, ticket.OwnedSaveName, StringComparison.Ordinal)
-            || _revision != ticket.SourceRevision
+            || _revision != ticket.SourceRevision + (afterActionStart ? 1 : 0)
             || GameMain.localPlanet?.id != ticket.OriginPlanetId
             || GameMain.gameTick < ticket.SavedGameTick)
         {

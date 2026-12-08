@@ -1,4 +1,4 @@
-# Large-save verification and checkpoint reload
+# Large-save verification, checkpoint creation and reload
 
 [简体中文](large-save-verification.zh-CN.md)
 
@@ -10,7 +10,19 @@ Ordinary non-Voyager v2 checkpoint reload uses the worker in both named-pipe pre
 
 Each request captures the protected ticket, save slot, and observed world generation on the Unity dispatcher. Full-file hashing runs in the background. The dispatcher repeats ticket, primary-coverage, session, and existing reload-context checks before accepting the proof. A prepared plan binds the verified context. Prepare releases its lease after validation. Commit performs fresh verification and transfers that same concrete lease to the existing session tracker through native-load adoption. Peaceful and version checks, one-time plan consumption, idempotency, durable reload-pending and reconciliation retain their existing roles. The bridge request deadline also bounds the asynchronous route.
 
-Pre-flight checkpoint creation and reuse before flight, general owned recovery, Voyager and return-only reloads, companion-file proofs, renamed LastExit, and supported legacy paths keep their synchronous readers and existing evidence requirements. Where those paths use `OwnedSaveRecoveryLease.Open`, its 64 MiB ceiling and roughly two-second synchronous budget still apply. An unsuccessful eligible verification does not reopen the file through the synchronous reader. A change to the initialized save root rejects eligible requests until outstanding work is reconciled and the coordinator is reinitialized.
+## Fresh checkpoint creation and departure
+
+On a supported native version and fixed local Windows save root, an ordinary solid-planet same-star flight that needs a fresh checkpoint uses first-evidence verification. The existing accepted normal action records a user-protected creation marker before the native save. The marker binds its original action and idempotency key, owned identity, session generation and source revision, exact generated destination, origin, destination planet and save-boundary tick. The save attempt holds the destination's ancestors and refuses an occupied slot. A positive native return and the unchanged save-boundary tick are required before the worker can take the exact destination. A file left by a refused or interrupted save confers no authority.
+
+The first-evidence entry point takes that successful-save receipt. Reload still requires a previously trusted canonical fingerprint. Both paths use the same Windows worker and budget. For creation, the caller pins the exact file after the save. The worker verifies identity, historical saved tick, native version and Peaceful mode, then streams the full-file hash. The action waits without running flight control. The original commit advances the session revision once and its idempotency key continues to identify that action.
+
+Final admission runs on Unity's main thread. It checks the original action, session generation, expected revision, owned identity, origin, exact slot, current Peaceful and version evidence, write blockers, primary coverage and the ordinary live flight prerequisites, including energy and fuel. The saved tick stays fixed while the live tick can advance. The held file supplies the fingerprint for the durable v2 ticket and its bound launch attempt. The lease stays held through final native entry, which uses the existing flight start without reopening the checkpoint through the synchronous reader.
+
+Before the ticket and bound attempt are durable, creation has no reload authority. An incomplete marker fences checkpoint authority and ordinary owned writes on restart, including when a ticket write landed but marker removal could not be confirmed. A native refusal or exception after possible mutation, cancelled or stale admission, or a failed persistence step leaves the original evidence for reconciliation. Preserve the marker, exact destination and original action/key. No automatic replay, restart continuation or marker-clearing operation is provided. Game end and Plugin shutdown cancel pending admission. Physical client disconnect and request timeout use the ordinary accepted-action reconciliation contract.
+
+## Remaining synchronous paths
+
+Existing checkpoint reuse, gas-atmosphere and Voyager checkpoint creation, general owned recovery, Voyager and return-only reloads, companion-file proofs, renamed LastExit and historical compatibility routes retain their bounded readers. On platforms, versions or initial roots outside the first-evidence route, fresh creation also retains its existing reader. Where those paths use `OwnedSaveRecoveryLease.Open`, its 64 MiB ceiling and roughly two-second synchronous budget still apply. Eligible verification failures do not reopen the file synchronously. A changed initialized root requires reconciliation and controlled reinitialization of the shared checkpoint store and verifier.
 
 ## Worker lifetime and budgets
 
@@ -22,10 +34,8 @@ Pre-flight checkpoint creation and reuse before flight, general owned recovery, 
 
 ## Offline and native qualification
 
-The offline tests use synthetic save prefixes and native/session substitutes. They exercise normal-size and 65 MiB checkpoint reload, dispatcher responsiveness, context drift, expiry, cancellation, and lease adoption or rejection. Set `SPHEREWRIGHT_QUALIFY_LARGE_SAVES=1` on Windows for the additional standalone 64 MiB through 1 GiB tests and exact aggregate boundary. Synthetic measurements are cache-eligible. File-symlink coverage requires Windows permission to create the fixture.
+The offline tests use synthetic save prefixes and native/session substitutes. They exercise normal-size and 65 MiB reload and fresh departure, held-file persistence, context drift, expiry, cancellation and restart fencing. The physical named-pipe test uses the real frame codec and coordinator with a loopback request handler. Set `SPHEREWRIGHT_QUALIFY_LARGE_SAVES=1` on Windows for standalone 64 MiB through 1 GiB tests and the exact aggregate boundary. Synthetic measurements are cache-eligible. File-symlink coverage requires Windows permission to create the fixture.
 
-Use an isolated test installation and save root for native qualification. Verify native loader sharing and the held file's lifetime through actual load and adoption, then measure cold-cache I/O, Unity-frame responsiveness, and actual checkpoint reload and recovery. Rebase the Core ownership and worker changes separately from the coordinator and transport changes. Recheck ticket, dispatcher, fingerprint, and tracker contracts on the new upstream revision.
+Use an isolated test installation and synthetic save root for native qualification. Verify the real save return and destination/tick boundary, save-adjacent slot effects, Windows sharing with the native writer and loader, ticket durability across interruption, and one funded native departure and reload. Measure cold-cache throughput and Unity responsiveness across the synchronous native save and subsequent background hash. Verify the exact held file through actual load and adoption.
 
-## Deferred work
-
-First-evidence checkpoint creation must prove the exact native save boundary and destination provenance, retain the file through durable v2 fingerprint persistence, and block departure until that succeeds. General multi-file recovery and generic durable import fencing remain separate. A later mode adapter can read typed evidence from the same held stream after hashing and before publication, inside the existing deadline. Keep version-specific parsing and live gameplay checks in that adapter.
+Rebase the Core ownership, lease and worker changes first, then the reload coordinator and transport, then fresh creation and departure. The last slice depends on the protected v2 ticket store, native save boundary, session generation and revision transition, the action update pump and the existing departure prerequisites. Recheck those seams on the new upstream revision. Generic multi-file recovery, durable managed-copy import fencing and gameplay-mode policy remain separate work.
