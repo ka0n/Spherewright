@@ -31,6 +31,8 @@
     <Compile Include="..\..\src\Spherewright.Plugin\Hosting\NativeTaskObserverOrderGuard.cs" Link="PluginHosting\NativeTaskObserverOrderGuard.cs" />
     <Compile Include="..\..\src\Spherewright.Plugin\Transport\PluginJson.cs" Link="PluginTransport\PluginJson.cs" />
     <Compile Include="..\..\src\Spherewright.Plugin\Game\GameplayJournalIdentity.cs" Link="PluginGame\GameplayJournalIdentity.cs" />
+    <Compile Include="..\..\src\Spherewright.Plugin\Game\ManagedCopyImport.cs" Link="PluginGame\ManagedCopyImport.cs" />
+    <Compile Include="..\..\src\Spherewright.Plugin\Game\UserSaveImportCoordinator.cs" Link="PluginGame\UserSaveImportCoordinator.cs" />
     <Compile Include="..\..\src\Spherewright.Plugin\Game\GameCallResult.cs" Link="PluginGame\GameCallResult.cs" />
     <Compile Include="..\..\src\Spherewright.Plugin\Game\BlueprintBuildStore.cs" Link="PluginGame\BlueprintBuildStore.cs" />
     <Compile Include="..\..\src\Spherewright.Plugin\Game\OwnedWorldResumeCoordinator.cs" Link="PluginGame\OwnedWorldResumeCoordinator.cs" />
@@ -70,6 +72,7 @@
     <Compile Include="..\..\src\Spherewright.Plugin\Game\GameSessionTracker.RemoteResumeSavePermission.cs" Link="PluginGame\GameSessionTracker.RemoteResumeSavePermission.cs" />
     <Compile Include="..\..\src\Spherewright.Plugin\Game\NormalGameActionCoordinator.CommitAccess.cs" Link="PluginGame\NormalGameActionCoordinator.CommitAccess.cs" />
     <Compile Include="..\..\src\Spherewright.Plugin\RuntimeDescriptor\OwnedWorldResumeTicketStore.cs" Link="PluginRuntimeDescriptor\OwnedWorldResumeTicketStore.cs" />
+    <Compile Include="..\..\src\Spherewright.Plugin\RuntimeDescriptor\ManagedCopyImportStore.cs" Link="PluginRuntimeDescriptor\ManagedCopyImportStore.cs" />
     <Compile Include="..\..\src\Spherewright.Plugin\RuntimeDescriptor\OwnedWorldResumeTicketStore.LiveSurfaceJournal.cs" Link="PluginRuntimeDescriptor\OwnedWorldResumeTicketStore.LiveSurfaceJournal.cs" />
     <Compile Include="..\..\src\Spherewright.Plugin\RuntimeDescriptor\OwnedWorldResumeTicketStore.SavedFileAccess.cs" Link="PluginRuntimeDescriptor\OwnedWorldResumeTicketStore.SavedFileAccess.cs" />
     <Compile Include="..\..\src\Spherewright.Plugin\RuntimeDescriptor\FlightCheckpointStore.cs" Link="PluginRuntimeDescriptor\FlightCheckpointStore.cs" />

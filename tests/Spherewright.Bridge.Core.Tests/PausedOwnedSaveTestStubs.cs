@@ -13,8 +13,18 @@ namespace Spherewright.Plugin.Game
     // Actual production capture, commit access, resave gate, Save/readback and
     // Store/lease/ticket operations are linked. This cannot certify Unity timing.
     internal sealed class PausedSaveTestWorld
-    { internal object? localLoadedPlanetFactory; internal PausedSaveTestDescriptor gameDesc = new(); internal string gameName = ""; }
-    internal sealed class PausedSaveTestDescriptor { internal bool isPeaceMode = true; }
+    {
+        internal object? localLoadedPlanetFactory;
+        internal PausedSaveTestDescriptor gameDesc = new();
+        internal string gameName = "";
+        internal FlightStartTestPlanet localPlanet = new();
+    }
+    internal sealed class PausedSaveTestDescriptor
+    {
+        internal bool isPeaceMode = true;
+        internal bool isSandboxMode = false;
+        internal float resourceMultiplier = 1;
+    }
     internal static partial class GameMain
     {
         internal static PausedSaveTestWorld? data;

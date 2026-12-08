@@ -34,6 +34,8 @@ public sealed class OwnedSaveRecoveryLease : IDisposable
     public bool IsBoundToIdentity(string expectedIdentity) =>
         string.Equals(_protectedIdentity, expectedIdentity, StringComparison.Ordinal);
 
+    internal bool IsBoundToPath(string exactPath) => string.Equals(_stream.Name, exactPath, StringComparison.Ordinal);
+
     // Compares a loaded native name to the leased file without disclosing it.
     public bool MatchesEmbeddedIdentity(string? actualIdentity) => !string.IsNullOrWhiteSpace(actualIdentity)
         && Prefix.EmbeddedIdentityFingerprint == CanonicalStateHash.Combine("native-save-embedded-identity-v1", actualIdentity);
@@ -78,13 +80,22 @@ public sealed class OwnedSaveRecoveryLease : IDisposable
     }
 
     private static OwnedSaveRecoveryLease OpenCore(string fixedSlotPath, string protectedIdentity, bool allowRenamedIdentity)
+        => Verify(new FileStream(fixedSlotPath, FileMode.Open, FileAccess.Read, FileShare.Read),
+            fixedSlotPath, protectedIdentity, allowRenamedIdentity);
+
+    // The exclusive import writer transfers its flushed, still-held handle.
+    // Keep the existing verification budget and never reopen the save by name.
+    internal static OwnedSaveRecoveryLease VerifyCreatedCopy(FileStream stream, string exactPath, string protectedIdentity) =>
+        Verify(stream, exactPath, protectedIdentity, allowRenamedIdentity: false);
+
+    private static OwnedSaveRecoveryLease Verify(FileStream stream, string fixedSlotPath, string protectedIdentity, bool allowRenamedIdentity)
     {
-        var stream = new FileStream(fixedSlotPath, FileMode.Open, FileAccess.Read, FileShare.Read);
         try
         {
             if (stream.Length > MaximumFileBytes)
                 throw new InvalidDataException("The recovery candidate exceeds the 64MiB bounded verification limit.");
             var timer = Stopwatch.StartNew();
+            stream.Position = 0;
             var prefix = OwnedSavePrefixReader.Read(stream, protectedIdentity);
             if (!prefix.EmbeddedIdentityPresent || !prefix.MatchesExpectedIdentity && !allowRenamedIdentity)
                 throw new InvalidDataException("The fixed slot does not match the exact protected identity.");

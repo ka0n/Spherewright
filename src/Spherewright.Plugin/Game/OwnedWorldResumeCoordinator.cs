@@ -57,6 +57,9 @@ internal sealed partial class OwnedWorldResumeCoordinator
         {
             return GameCallResult<PreparedOwnedWorldResumePlan>.Failed(readinessError);
         }
+        if (_tickets.ManagedCopyImports.Blocker is { } importBlocker
+            && request.RecoveryMode != OwnedWorldResumeModes.OpenSavedPrimary)
+            return GameCallResult<PreparedOwnedWorldResumePlan>.Failed(ImportFenceRecoveryError(importBlocker));
 
         if (!TryGetTicket(request, request.ResumeToken, out var ticket, out var provenance, out var ticketRejection)
             || ticket is null)
@@ -351,6 +354,10 @@ internal sealed partial class OwnedWorldResumeCoordinator
 
         var readinessError = TestWorldCoordinator.ValidateMainMenuReady();
         var payload = plan.Payload;
+        if (_tickets.ManagedCopyImports.Blocker is { } importBlocker
+            && (payload.Request.RecoveryMode != OwnedWorldResumeModes.OpenSavedPrimary
+                || !_tickets.CanOpenPrimaryWithImportFence(payload.Ticket)))
+            return GameCallResult<OwnedWorldResumeResult>.Failed(ImportFenceRecoveryError(importBlocker));
         if (payload.RequiresConfirmation
             ? !OwnedWorldReauthorizationPolicy.MatchesConfirmation(request.UserConfirmedInConversation,
                 payload.Fingerprint, request.ConfirmationDigest)
@@ -759,6 +766,46 @@ internal sealed partial class OwnedWorldResumeCoordinator
         lease = null;
         primaryLease = null;
         rejection = string.Empty;
+        if (!_tickets.CanOpenPrimaryWithImportFence(ticket)
+            || _tickets.ManagedCopyImports.Blocker is not null && request.RecoveryMode != OwnedWorldResumeModes.OpenSavedPrimary)
+        {
+            rejection = _tickets.ManagedCopyImports.Blocker ?? "The original managed-copy completion receipt is unavailable.";
+            return false;
+        }
+        if (request.RecoveryMode == OwnedWorldResumeModes.Default && ticket.ManagedCopyImportActionId is not null)
+        {
+            if (request.RecoveryDeadlineUtc.HasValue || !string.IsNullOrEmpty(request.RecoveryScope)
+                || request.MaximumChargeGameTicks != 0 || request.MaximumChargeWallSeconds != 0d
+                || OwnedWorldRecoveryPolicy.HasPriorFailedResumeWitness(request))
+            {
+                rejection = "The initial managed-copy ticket only supports its exact local primary for default recovery.";
+                return false;
+            }
+            // The import ticket is armed after hashing and journal publication.
+            // Its durable receipt supplies the exact primary evidence even
+            // when the save predates the ordinary ticket timestamp window.
+            if (IsLiveDspProcess(ticket.SourceProcessId))
+            {
+                rejection = "The source DSP process is still running; restart recovery requires a stopped source.";
+                return false;
+            }
+            try
+            {
+                lease = OwnedSaveRecoveryLease.Open(GameSave.SavePath(ticket.OwnedSaveName), ticket.OwnedSaveName);
+                if (!_tickets.MatchesManagedCopyBaseline(ticket, lease))
+                    throw new InvalidDataException("The held primary no longer matches the durable import receipt.");
+                payload = new OwnedWorldResumePlanPayload(ticket, OwnedWorldResumeSourceKind.OwnedPrimary,
+                    request, lease, provenance, _sessions.Revision);
+                return true;
+            }
+            catch (Exception exception)
+            {
+                lease?.Dispose();
+                lease = null;
+                rejection = "The exact managed-copy primary cannot prove its durable import baseline (" + exception.GetType().Name + ").";
+                return false;
+            }
+        }
         if (request.RecoveryMode == OwnedWorldResumeModes.OpenSavedLastExit)
         {
             if (ticket.SourceProcessId != Process.GetCurrentProcess().Id && IsLiveDspProcess(ticket.SourceProcessId))
@@ -795,6 +842,9 @@ internal sealed partial class OwnedWorldResumeCoordinator
             try
             {
                 lease = OwnedSaveRecoveryLease.Open(GameSave.SavePath(ticket.OwnedSaveName), ticket.OwnedSaveName);
+                if (ticket.ManagedCopyImportActionId is not null && lease.Prefix.GameTick == ticket.MinimumGameTick
+                    && !_tickets.MatchesManagedCopyBaseline(ticket, lease))
+                    throw new InvalidDataException("The import-point primary does not match the durable import receipt.");
                 var lastExitPath = GameSave.SavePath(GameSave.LastExit);
                 if (File.Exists(lastExitPath))
                 {
@@ -1023,6 +1073,10 @@ internal sealed partial class OwnedWorldResumeCoordinator
 
         return true;
     }
+
+    private static BridgeError ImportFenceRecoveryError(string message) => BridgeError.Create(
+        BridgeErrorCodes.ActionOutcomeUnknown, message, false,
+        "Preserve the original import. Only an independently authorized, unrelated protected primary may be opened while the readable fence is active.");
 
     private bool TryResolveRemotePrimaryPayload(OwnedWorldResumeTicket ticket, PrepareOwnedWorldResumeRequest request,
         string provenance, out OwnedWorldResumePlanPayload? payload, out OwnedSaveRecoveryLease? source,

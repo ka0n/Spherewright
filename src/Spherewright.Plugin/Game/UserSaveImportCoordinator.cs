@@ -3,6 +3,7 @@ using Spherewright.Contracts.Actions;
 using Spherewright.Contracts.Errors;
 using Spherewright.Contracts.Journals;
 using Spherewright.Contracts.Sessions;
+using Spherewright.Plugin.RuntimeDescriptor;
 
 namespace Spherewright.Plugin.Game;
 
@@ -16,6 +17,7 @@ internal sealed class UserSaveImportCoordinator
     private readonly bool _enabled;
     private readonly bool _writesConfigured;
     private readonly GameSessionTracker _sessions;
+    private readonly Func<string, long, OwnedWorldGameplayJournalCheckpoint> _attachJournal;
     private readonly PreparedPlanStore<UserSaveImportPlanPayload> _plans;
     private readonly IdempotencyCache<UserSaveImportResult> _idempotency;
     private readonly Dictionary<string, ActionResultSnapshot> _actions =
@@ -27,11 +29,13 @@ internal sealed class UserSaveImportCoordinator
         int planLifetimeSeconds,
         int idempotencyRetentionMinutes,
         int idempotencyCapacity,
-        GameSessionTracker sessions)
+        GameSessionTracker sessions,
+        Func<string, long, OwnedWorldGameplayJournalCheckpoint> attachJournal)
     {
         _enabled = enabled;
         _writesConfigured = writesConfigured;
         _sessions = sessions;
+        _attachJournal = attachJournal;
         _plans = new PreparedPlanStore<UserSaveImportPlanPayload>(
             TimeSpan.FromSeconds(planLifetimeSeconds),
             8);
@@ -62,6 +66,9 @@ internal sealed class UserSaveImportCoordinator
                 "Enable writes and restart DSP before preparing an import."));
         }
 
+        if (_sessions.ManagedCopyImports.Blocker is { } blocker)
+            return GameCallResult<PreparedUserSaveImportPlan>.Failed(ImportFenceError(blocker));
+
         if (!_sessions.TryGetCurrentUnownedImportCandidateOnMainThread(
                 requestedSessionId,
                 out var candidateData,
@@ -79,9 +86,9 @@ internal sealed class UserSaveImportCoordinator
         {
             return GameCallResult<PreparedUserSaveImportPlan>.Failed(BridgeError.Create(
                 BridgeErrorCodes.WriteSubsystemQuarantined,
-                "Save import is quarantined after an earlier unproved copy outcome in this loaded session.",
+                "The current session is quarantined.",
                 false,
-                "Do not retry the import in this session; inspect the retained action and manually reload the intended original world before starting a new flow."));
+                "Inspect the retained action before preparing an import."));
         }
 
         if (request.ExpectedRevision != _sessions.Revision)
@@ -93,6 +100,12 @@ internal sealed class UserSaveImportCoordinator
                 "Read restricted session state and prepare a fresh plan for its exact revision."));
         }
 
+        var observedWorld = GameSessionTracker.ObserveImportWorld(candidateData);
+        if (observedWorld is null)
+            return GameCallResult<PreparedUserSaveImportPlan>.Failed(BridgeError.Create(
+                BridgeErrorCodes.StaleState, "The original loaded-world identity is unavailable.", false,
+                "Read the restricted session again after its exact world is ready."));
+
         var generatedSaveName = SpherewrightSaveNameFactory.CreateImportedWorldName(
             DateTimeOffset.UtcNow,
             Guid.NewGuid());
@@ -100,6 +113,7 @@ internal sealed class UserSaveImportCoordinator
             requestedSessionId!,
             request.ExpectedRevision,
             candidateData,
+            observedWorld,
             generatedSaveName);
         PreparedPlan<UserSaveImportPlanPayload> plan;
         try
@@ -115,7 +129,7 @@ internal sealed class UserSaveImportCoordinator
                 "Wait for existing plans to expire, then prepare this exact loaded session again."));
         }
 
-        return GameCallResult<PreparedUserSaveImportPlan>.Succeeded(new PreparedUserSaveImportPlan
+        var result = new PreparedUserSaveImportPlan
         {
             Prepared = true,
             PlanToken = plan.Token,
@@ -135,8 +149,15 @@ internal sealed class UserSaveImportCoordinator
                     Message = "A subsequent explicit confirmation from the user in the current conversation is required.",
                 },
             },
-            CompletionCondition = "After a subsequent explicit user confirmation, DSP's normal save API creates a new internally named copy and its exact header tick must be reread before the current GameData becomes Spherewright-owned. The original save is never addressed or overwritten, and journal coverage starts at import.",
-        });
+            CompletionCondition = "After subsequent explicit confirmation, an exclusive native save must produce the exact held copy. Ownership follows durable lineage, the import-point journal baseline and protected restart ticket.",
+        };
+        if (!_sessions.ManagedCopyWriterAvailable)
+            result.CommitBlockers.Add(new WriteBlocker
+            {
+                Code = BridgeErrorCodes.ActionRejected,
+                Message = GameSessionTracker.ManagedCopyWriterUnavailable,
+            });
+        return GameCallResult<PreparedUserSaveImportPlan>.Succeeded(result);
     }
 
     public GameCallResult<UserSaveImportResult> CommitOnMainThread(
@@ -184,6 +205,28 @@ internal sealed class UserSaveImportCoordinator
                 "Reuse it only for the original import commit."));
         }
 
+        if (_sessions.ManagedCopyImports.Pending?.Intent is { } original
+            && original.SessionId == requestedSessionId && original.IdempotencyKey == request.IdempotencyKey)
+        {
+            if (original.RequestFingerprint != fingerprint)
+                return GameCallResult<UserSaveImportResult>.Failed(BridgeError.Create(
+                    BridgeErrorCodes.IdempotencyConflict, "The key is bound to the original pending import.", false,
+                    "Use the original action and request for reconciliation."));
+            return GameCallResult<UserSaveImportResult>.Succeeded(new UserSaveImportResult
+            {
+                Accepted = true,
+                IdempotentReplay = true,
+                ActionId = original.ActionId,
+                State = NormalActionStates.OutcomeUnknown,
+                OriginalSavePreserved = true,
+                JournalTrackingMode = GameplayJournalTrackingModes.AttachedExistingSave,
+                HistoricalCoverageComplete = false,
+            });
+        }
+
+        if (_sessions.ManagedCopyImports.Blocker is { } blocker)
+            return GameCallResult<UserSaveImportResult>.Failed(ImportFenceError(blocker));
+
         if (!_enabled)
         {
             return GameCallResult<UserSaveImportResult>.Failed(BridgeError.Create(
@@ -206,9 +249,9 @@ internal sealed class UserSaveImportCoordinator
         {
             return GameCallResult<UserSaveImportResult>.Failed(BridgeError.Create(
                 BridgeErrorCodes.WriteSubsystemQuarantined,
-                "Save import is quarantined after an earlier unproved copy outcome in this loaded session.",
+                "The current session is quarantined.",
                 false,
-                "Do not retry with a new key; inspect the retained action and manually reload the intended original world before starting a new flow."));
+                "Inspect the retained action before preparing an import."));
         }
 
         if (!_idempotency.HasCapacity(requestedSessionId!))
@@ -251,6 +294,11 @@ internal sealed class UserSaveImportCoordinator
                 ConfirmationPrompt));
         }
 
+        if (!_sessions.ManagedCopyWriterAvailable)
+            return GameCallResult<UserSaveImportResult>.Failed(BridgeError.Create(
+                BridgeErrorCodes.ActionRejected, GameSessionTracker.ManagedCopyWriterUnavailable, false,
+                "Retain the original save and use a build with a qualified native writer."));
+
         if (!_plans.TryTake(request.PlanToken, out var plan, out var expired) || plan is null)
         {
             return GameCallResult<UserSaveImportResult>.Failed(BridgeError.Create(
@@ -264,7 +312,8 @@ internal sealed class UserSaveImportCoordinator
         var readinessError = ValidateConfirmedWorldOnMainThread(
             payload.SessionId,
             payload.Revision,
-            payload.Data);
+            payload.Data,
+            payload.ObservedWorld);
         if (readinessError is not null)
         {
             return GameCallResult<UserSaveImportResult>.Failed(readinessError);
@@ -306,31 +355,34 @@ internal sealed class UserSaveImportCoordinator
         };
         _actions.Add(actionId, action);
 
-        var imported = _sessions.TryImportCurrentSessionAsOwnedCopyOnMainThread(
+        var outcome = _sessions.ImportManagedCopyOnMainThread(
             payload.SessionId,
             payload.Revision,
             payload.Data,
+            payload.ObservedWorld,
             payload.GeneratedSaveName,
             actionId,
+            request.IdempotencyKey,
+            fingerprint,
+            _attachJournal,
             out var savedGameTick,
-            out var outcomeUnknown,
-            out var rejection);
+            out var message);
+        var published = outcome == ManagedCopyImportOutcome.Published;
+        var completed = published || outcome == ManagedCopyImportOutcome.CompletedUnpublished;
         action.CompletedAtGameTick = GameMain.gameTick;
         action.Terminal = true;
-        action.Succeeded = imported;
-        action.State = imported
+        action.Succeeded = completed;
+        action.State = completed
             ? NormalActionStates.Completed
-            : outcomeUnknown
+            : outcome == ManagedCopyImportOutcome.Unresolved
                 ? NormalActionStates.OutcomeUnknown
                 : NormalActionStates.ActionFailed;
-        action.Message = imported
-            ? "The explicitly confirmed world was normally saved under a new internal owned identity, its exact header tick was proved, and the original save remained unchanged."
-            : rejection;
+        action.Message = message;
 
         accepted.State = action.State;
-        accepted.SessionId = imported ? payload.SessionId : null;
-        accepted.PlanetId = imported ? planetId : null;
-        accepted.SavedGameTick = imported ? savedGameTick : null;
+        accepted.SessionId = published ? payload.SessionId : null;
+        accepted.PlanetId = published ? planetId : null;
+        accepted.SavedGameTick = completed ? savedGameTick : null;
         return GameCallResult<UserSaveImportResult>.Succeeded(CloneAsReplay(accepted, false));
     }
 
@@ -342,14 +394,41 @@ internal sealed class UserSaveImportCoordinator
             return true;
         }
 
-        result = null;
-        return false;
+        var pending = _sessions.ManagedCopyImports.Pending;
+        var completed = pending?.Intent.ActionId == actionId ? null : _sessions.ManagedCopyImports.FindCompleted(actionId);
+        var record = completed ?? (pending?.Intent.ActionId == actionId ? pending : null);
+        if (record is null)
+        {
+            result = null;
+            return false;
+        }
+
+        result = new ActionResultSnapshot
+        {
+            ActionId = actionId,
+            ActionKind = NormalActionKinds.UserSaveImport,
+            State = completed is null ? NormalActionStates.OutcomeUnknown : NormalActionStates.Completed,
+            Terminal = true,
+            Succeeded = completed is not null,
+            SessionId = record.Intent.SessionId,
+            PlanetId = record.Intent.PlanetId,
+            IdempotencyKey = record.Intent.IdempotencyKey,
+            StartedAtGameTick = record.Intent.SavedTick,
+            Message = completed is null ? record.Message
+                : "Managed-copy import completed durably. Read the current session to verify live ownership or use protected recovery.",
+        };
+        return true;
     }
+
+    private static BridgeError ImportFenceError(string message) => BridgeError.Create(
+        BridgeErrorCodes.ActionOutcomeUnknown, message, false,
+        "Preserve the originating action and protected import evidence. Poll the original action and reconcile before retrying.");
 
     private BridgeError? ValidateConfirmedWorldOnMainThread(
         string sessionId,
         long revision,
-        GameData expectedData)
+        GameData expectedData,
+        string observedWorld)
     {
         if (!_sessions.TryGetCurrentUnownedImportCandidateOnMainThread(sessionId, out var currentData, out var rejection)
             || currentData is null
@@ -357,7 +436,7 @@ internal sealed class UserSaveImportCoordinator
         {
             return BridgeError.Create(
                 BridgeErrorCodes.StaleSession,
-                rejection,
+                string.IsNullOrWhiteSpace(rejection) ? "The exact prepared loaded world changed." : rejection,
                 true,
                 "The confirmation cannot cross a loaded-world change; prepare the current session and ask again.");
         }
@@ -370,6 +449,11 @@ internal sealed class UserSaveImportCoordinator
                 true,
                 "Prepare a fresh plan for the current revision and ask for confirmation again.");
         }
+
+        if (GameSessionTracker.ObserveImportWorld(currentData) != observedWorld)
+            return BridgeError.Create(BridgeErrorCodes.StaleState,
+                "The prepared source identity or world evidence changed.", false,
+                "Read the current session and prepare a fresh import disclosure.");
 
         if (UnityEngine.Object.FindObjectOfType<GameLoader>() is not null
             || currentData.localPlanet is null
@@ -430,16 +514,19 @@ internal sealed class UserSaveImportCoordinator
             string sessionId,
             long revision,
             GameData data,
+            string observedWorld,
             string generatedSaveName)
         {
             SessionId = sessionId;
             Revision = revision;
             Data = data;
+            ObservedWorld = observedWorld;
             GeneratedSaveName = generatedSaveName;
             Fingerprint = CanonicalStateHash.Combine(
                 "user-save-import",
                 sessionId,
                 revision,
+                observedWorld,
                 generatedSaveName);
         }
 
@@ -448,6 +535,8 @@ internal sealed class UserSaveImportCoordinator
         public long Revision { get; }
 
         public GameData Data { get; }
+
+        public string ObservedWorld { get; }
 
         public string GeneratedSaveName { get; }
 

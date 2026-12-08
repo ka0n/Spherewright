@@ -35,6 +35,8 @@ internal sealed class TestWorldCoordinator
 
     public GameCallResult<PreparedTestWorldPlan> PrepareOnMainThread(PrepareTestWorldRequest request)
     {
+        if (_sessions.ManagedCopyImports.Blocker is { } blocker)
+            return GameCallResult<PreparedTestWorldPlan>.Failed(ImportFenceError(blocker));
         if (request.GalaxySeed < 0 || request.GalaxySeed > 99999999)
         {
             return GameCallResult<PreparedTestWorldPlan>.Failed(BridgeError.Create(
@@ -126,6 +128,9 @@ internal sealed class TestWorldCoordinator
                 false,
                 "Use the original request or generate a new idempotency key."));
         }
+
+        if (_sessions.ManagedCopyImports.Blocker is { } blocker)
+            return GameCallResult<TestWorldCreationResult>.Failed(ImportFenceError(blocker));
 
         if (!_writesConfigured)
         {
@@ -279,6 +284,9 @@ internal sealed class TestWorldCoordinator
             State = result.State,
         };
     }
+
+    private static BridgeError ImportFenceError(string message) => BridgeError.Create(
+        BridgeErrorCodes.ActionOutcomeUnknown, message, false, "Reconcile the original managed-copy import before creating another world.");
 
     internal static BridgeError? ValidateMainMenuReady()
     {

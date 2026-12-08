@@ -49,7 +49,8 @@ internal sealed partial class GameSessionTracker : IDisposable
         string gameVersion,
         OwnedWorldResumeTicketStore resumeTickets,
         FlightCheckpointStore flightCheckpoints,
-        ManualLogSource logger)
+        ManualLogSource logger,
+        IManagedCopyWriter? managedCopyWriter = null)
     {
         _writesConfigured = writesConfigured;
         _userSaveImportConfigured = userSaveImportConfigured;
@@ -57,6 +58,7 @@ internal sealed partial class GameSessionTracker : IDisposable
         _resumeTickets = resumeTickets;
         _flightCheckpoints = flightCheckpoints;
         _logger = logger;
+        _managedCopyWriter = managedCopyWriter;
     }
 
     public bool GameLoaded { get; private set; }
@@ -78,11 +80,11 @@ internal sealed partial class GameSessionTracker : IDisposable
     // Null for new/imported/manual worlds, legacy tickets and checkpoint/quarantine reloads.
     public long? ConfirmedPlannedResumeMinimumGameTick { get; private set; }
 
-    public string WriteHealth => _writeHealth;
+    public string WriteHealth => ManagedCopyImports.Blocker is null ? _writeHealth : WriteHealthStates.Quarantined;
 
-    public string? WriteQuarantineActionId => _writeQuarantineActionId;
+    public string? WriteQuarantineActionId => ManagedCopyImports.Pending?.Intent.ActionId ?? _writeQuarantineActionId;
 
-    public string? WriteQuarantineReason => _writeQuarantineReason;
+    public string? WriteQuarantineReason => ManagedCopyImports.Blocker ?? _writeQuarantineReason;
 
     public string? ResumeAdoptionError => _resumeAdoptionError;
 
@@ -134,6 +136,7 @@ internal sealed partial class GameSessionTracker : IDisposable
 
     public void ExpectNextSessionToBeOwned(string saveName)
     {
+        if (ManagedCopyImports.Blocker is { } importBlocker) throw new InvalidOperationException(importBlocker);
         if (string.IsNullOrWhiteSpace(saveName))
         {
             throw new ArgumentException("An owned save name is required.", nameof(saveName));
@@ -451,7 +454,9 @@ internal sealed partial class GameSessionTracker : IDisposable
                 PeacefulMode = PeacefulModeStates.Unknown,
                 SandboxMode = SandboxModeStates.Unknown,
                 WritesAllowed = false,
-                WriteHealth = _writeHealth,
+                WriteHealth = WriteHealth,
+                WriteQuarantineActionId = WriteQuarantineActionId,
+                WriteBlockers = CreateRestrictedWriteBlockers(),
                 OwnedSaveState = _ownedSaveState,
                 OwnedSaveError = _ownedSaveError,
                 RestartResumeAvailable = _resumeTickets.HasCurrentTicket,
@@ -477,8 +482,9 @@ internal sealed partial class GameSessionTracker : IDisposable
                 PeacefulMode = PeacefulModeStates.Unknown,
                 SandboxMode = SandboxModeStates.Unknown,
                 WritesAllowed = false,
-                WriteHealth = _writeHealth,
-                WriteQuarantineActionId = _writeQuarantineActionId,
+                WriteHealth = WriteHealth,
+                WriteQuarantineActionId = WriteQuarantineActionId,
+                WriteBlockers = CreateRestrictedWriteBlockers(),
                 OwnedSaveState = OwnedSaveStates.None,
                 UserSaveImportConfigured = _userSaveImportConfigured,
                 Capabilities = CreateUnownedCapabilities(),
@@ -518,8 +524,8 @@ internal sealed partial class GameSessionTracker : IDisposable
             SandboxMode = sandboxState,
             ResourceMultiplier = descriptor?.resourceMultiplier,
             WritesAllowed = writesAllowed,
-            WriteHealth = _writeHealth,
-            WriteQuarantineActionId = _writeQuarantineActionId,
+            WriteHealth = WriteHealth,
+            WriteQuarantineActionId = WriteQuarantineActionId,
             WriteBlockers = blockers,
             OwnedSaveState = _ownedSaveState,
             OwnedSaveError = _ownedSaveError,
@@ -537,8 +543,10 @@ internal sealed partial class GameSessionTracker : IDisposable
 
     private List<string> CreateIdleCapabilities()
     {
-        var capabilities = new List<string> { "bridge.status", "new-game.create", "owned-game.resume", "action.read" };
-        if (_flightCheckpoints.HasCurrentTicket)
+        var capabilities = new List<string> { "bridge.status", "action.read" };
+        if (ManagedCopyImports.Blocker is null || _resumeTickets.HasCurrentTicket) capabilities.Add("owned-game.resume");
+        if (ManagedCopyImports.Blocker is null) capabilities.Add("new-game.create");
+        if (ManagedCopyImports.Blocker is null && _flightCheckpoints.HasCurrentTicket)
         {
             capabilities.Add("flight-checkpoint.reload");
         }
@@ -549,13 +557,23 @@ internal sealed partial class GameSessionTracker : IDisposable
     private List<string> CreateUnownedCapabilities()
     {
         var capabilities = new List<string> { "bridge.status", "session.safe-status" };
-        if (_userSaveImportConfigured
-            && string.Equals(_writeHealth, WriteHealthStates.Healthy, StringComparison.Ordinal))
+        if (ManagedCopyImports.Blocker is not null) capabilities.Add("action.read");
+        if (_userSaveImportConfigured && ManagedCopyWriterAvailable
+            && string.Equals(WriteHealth, WriteHealthStates.Healthy, StringComparison.Ordinal))
         {
             capabilities.Add("user-save.import.prepare");
         }
 
         return capabilities;
+    }
+
+    private List<WriteBlocker> CreateRestrictedWriteBlockers()
+    {
+        var result = new List<WriteBlocker>();
+        if (CreateManagedCopyImportBlocker() is { } blocker) result.Add(blocker);
+        else if (_userSaveImportConfigured && !ManagedCopyWriterAvailable)
+            result.Add(new WriteBlocker { Code = BridgeErrorCodes.ActionRejected, Message = ManagedCopyWriterUnavailable });
+        return result;
     }
 
     public bool TryGetCurrentUnownedImportCandidateOnMainThread(
@@ -587,7 +605,8 @@ internal sealed partial class GameSessionTracker : IDisposable
 
         if (_expectedOwnedSaveName is not null
             || _expectedResumeTicket is not null
-            || _expectedFlightCheckpoint is not null)
+            || _expectedFlightCheckpoint is not null
+            || _flightCheckpoints.HasUnreconciledReload)
         {
             rejection = "Another protected world-adoption flow is active.";
             return false;
@@ -619,7 +638,7 @@ internal sealed partial class GameSessionTracker : IDisposable
         state.FlightCheckpointOriginPlanetId = ticket.OriginPlanetId;
         state.FlightCheckpointDestinationPlanetId = ticket.DestinationPlanetId;
         state.FlightCheckpointGameTick = ticket.SavedGameTick;
-        if (!state.Capabilities.Contains("flight-checkpoint.reload"))
+        if (ManagedCopyImports.Blocker is null && !state.Capabilities.Contains("flight-checkpoint.reload"))
         {
             state.Capabilities.Add("flight-checkpoint.reload");
         }
@@ -631,181 +650,6 @@ internal sealed partial class GameSessionTracker : IDisposable
         {
             _revision++;
         }
-    }
-
-    public bool TryImportCurrentSessionAsOwnedCopyOnMainThread(
-        string expectedSessionId,
-        long expectedRevision,
-        GameData expectedData,
-        string newOwnedSaveName,
-        string actionId,
-        out long? savedGameTick,
-        out bool outcomeUnknown,
-        out string? rejection)
-    {
-        savedGameTick = null;
-        outcomeUnknown = false;
-        rejection = null;
-        if (!UserSaveImportSafetyPolicy.IsEnabled(_writesConfigured, _userSaveImportConfigured)
-            || !string.Equals(_writeHealth, WriteHealthStates.Healthy, StringComparison.Ordinal)
-            || string.IsNullOrWhiteSpace(newOwnedSaveName)
-            || newOwnedSaveName.Length > 96
-            || !Guid.TryParse(actionId, out _))
-        {
-            rejection = "The generated owned-copy identity is invalid or import is disabled.";
-            return false;
-        }
-
-        if (!TryGetCurrentUnownedImportCandidateOnMainThread(expectedSessionId, out var currentData, out var candidateRejection)
-            || currentData is null
-            || !UserSaveImportSafetyPolicy.MatchesPreparedCandidate(
-                expectedSessionId,
-                _sessionId,
-                expectedRevision,
-                _revision,
-                expectedData,
-                currentData))
-        {
-            rejection = string.IsNullOrWhiteSpace(candidateRejection)
-                ? "The exact confirmed world or revision changed before save."
-                : candidateRejection;
-            return false;
-        }
-
-        var localPlanet = currentData.localPlanet;
-        if (localPlanet is null
-            || currentData.localLoadedPlanetFactory is null
-            || UnityEngine.Object.FindObjectOfType<GameLoader>() is not null)
-        {
-            rejection = "The exact confirmed world is no longer ready for a normal save.";
-            return false;
-        }
-
-        var descriptor = currentData.gameDesc;
-        if (descriptor is null
-            || !GameplayModePolicy.AllowsNormalActions(
-                descriptorAvailable: true,
-                descriptor.isPeaceMode,
-                descriptor.isSandboxMode,
-                GameMain.sandboxToolsEnabled,
-                descriptor.resourceMultiplier))
-        {
-            rejection = "The exact confirmed world no longer satisfies the confirmed peaceful-mode policy.";
-            return false;
-        }
-
-        try
-        {
-            var candidatePath = GameSave.SavePath(newOwnedSaveName);
-            if (string.IsNullOrWhiteSpace(candidatePath) || File.Exists(candidatePath))
-            {
-                rejection = "The generated owned-copy identity is not unused.";
-                return false;
-            }
-        }
-        catch (Exception exception) when (
-            exception is IOException
-            || exception is UnauthorizedAccessException
-            || exception is ArgumentException
-            || exception is NotSupportedException)
-        {
-            rejection = $"The generated owned-copy target could not be checked ({exception.GetType().Name}).";
-            return false;
-        }
-
-        var originalGameName = currentData.gameName;
-        if (string.IsNullOrWhiteSpace(originalGameName))
-        {
-            rejection = "The loaded world's internal original identity is unavailable; no save was attempted.";
-            return false;
-        }
-
-        var expectedSavedTick = GameMain.gameTick;
-        var saveReturnedTrue = false;
-        try
-        {
-            GameMain.gameName = newOwnedSaveName;
-            if (!GameSave.SaveCurrentGame(newOwnedSaveName))
-            {
-                GameMain.gameName = originalGameName;
-                rejection = "DSP's normal save API returned false; the current world remains unowned.";
-                return false;
-            }
-
-            saveReturnedTrue = true;
-            GameSave.ReadHeader(newOwnedSaveName, false, out var header);
-            if (!UserSaveImportSafetyPolicy.HasVerifiedCopyHeader(
-                    saveReturnedTrue,
-                    expectedSavedTick,
-                    header?.gameTick))
-            {
-                GameMain.gameName = originalGameName;
-                outcomeUnknown = true;
-                rejection = "The newly saved copy could not prove its exact game tick; no ownership was adopted.";
-                QuarantineUnownedImport(actionId, rejection);
-                return false;
-            }
-
-            _ownedData = currentData;
-            _ownedSaveName = newOwnedSaveName;
-            _ownedSaveState = OwnedSaveStates.Saved;
-            _ownedSaveError = null;
-            _ownedSessionStartTick = expectedSavedTick;
-            _lastOwnedSaveGameTick = expectedSavedTick;
-            _lastPlanetId = localPlanet.id;
-            _writeHealth = WriteHealthStates.Healthy;
-            _writeQuarantineActionId = null;
-            _writeQuarantineReason = null;
-            _currentFlightCheckpointId = null;
-            _currentSessionLoadedFromFlightCheckpoint = false;
-            CurrentOwnedSessionStartedAsNewGame = false;
-            _revision++;
-            savedGameTick = expectedSavedTick;
-
-            try
-            {
-                _resumeTickets.ArmFromHealthySavedOwnedSession(
-                    newOwnedSaveName,
-                    expectedSessionId,
-                    localPlanet.id,
-                    expectedSavedTick,
-                    CaptureGameplayJournalCheckpointOnMainThread());
-            }
-            catch (Exception exception)
-            {
-                _logger.LogWarning($"Spherewright imported the owned copy but could not arm restart-resume ({exception.GetType().Name})");
-            }
-
-            _logger.LogInfo("Spherewright adopted an explicitly confirmed normal-save copy; the original save identity was not logged or modified");
-            return true;
-        }
-        catch (Exception exception)
-        {
-            if (!IsCurrentSessionOwned && ReferenceEquals(GameMain.data, expectedData))
-            {
-                GameMain.gameName = originalGameName;
-            }
-
-            outcomeUnknown = saveReturnedTrue;
-            rejection = saveReturnedTrue
-                ? $"The owned-copy save completed but verification failed ({exception.GetType().Name}); no ownership was adopted."
-                : $"DSP rejected the normal owned-copy save ({exception.GetType().Name}); the current world remains unowned.";
-            if (outcomeUnknown)
-            {
-                QuarantineUnownedImport(actionId, rejection);
-            }
-
-            _logger.LogError($"Spherewright user-save import failed without exposing either save identity ({exception.GetType().Name})");
-            return false;
-        }
-    }
-
-    private void QuarantineUnownedImport(string actionId, string reason)
-    {
-        _writeHealth = WriteHealthStates.Quarantined;
-        _writeQuarantineActionId = actionId;
-        _writeQuarantineReason = reason;
-        _logger.LogError("Spherewright quarantined current-session save import after an unproved owned-copy outcome");
     }
 
     private static List<string> CreateOwnedCapabilities(bool writesAllowed, string writeHealth)
@@ -905,6 +749,10 @@ internal sealed partial class GameSessionTracker : IDisposable
             throw new ArgumentNullException(nameof(ticket));
         }
 
+        if (!_resumeTickets.CanOpenPrimaryWithImportFence(ticket)
+            || ManagedCopyImports.Blocker is not null && (!savedWorldOpenOnly || exactLastExitOpen))
+            throw new InvalidOperationException("Managed-copy import reconciliation blocks this protected load.");
+
         if (((GameMain.data is not null || GameMain.isRunning) && !DSPGame.IsMenuDemo)
             || _expectedOwnedSaveName is not null
             || _expectedResumeTicket is not null
@@ -966,8 +814,10 @@ internal sealed partial class GameSessionTracker : IDisposable
         if (!savedWorldOpenOnly && !homePrimaryDiscard && remoteEvidence is null && sourceLease is not null && (ticket.GameplayJournalCheckpoint is null
             || !string.IsNullOrWhiteSpace(ticket.QuarantineActionId)
             || !sourceLease.Prefix.MatchesExpectedIdentity
-            || !OwnedWorldReauthorizationPolicy.AllowsLeaseTick(sourceLease.Prefix.GameTick,
-                ticket.MinimumGameTick, reauthorizingExpiredPrimary, reauthorizingFixedAutosave0)))
+            || !(OwnedWorldReauthorizationPolicy.AllowsLeaseTick(sourceLease.Prefix.GameTick,
+                    ticket.MinimumGameTick, reauthorizingExpiredPrimary, reauthorizingFixedAutosave0)
+                || resumeSource == OwnedWorldResumeSourceKind.OwnedPrimary
+                    && _resumeTickets.MatchesManagedCopyBaseline(ticket, sourceLease))))
             throw new InvalidOperationException("Verified recovery requires its mode-specific tick and a healthy Journal-bearing ticket.");
 
         ResetSavedWorldOpen(clearFailure: true);
@@ -1100,6 +950,7 @@ internal sealed partial class GameSessionTracker : IDisposable
 
     public void ExpectNextSessionToBeLoadedFromFlightCheckpoint(FlightCheckpointTicket ticket, OwnedSaveRecoveryLease checkpointLease)
     {
+        if (ManagedCopyImports.Blocker is { } importBlocker) throw new InvalidOperationException(importBlocker);
         if (ticket is null)
         {
             throw new ArgumentNullException(nameof(ticket));

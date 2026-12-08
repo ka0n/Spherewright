@@ -498,6 +498,11 @@ internal sealed class FlightCheckpointReloadCoordinator
 
     private bool TryValidateReloadContext(FlightCheckpointTicket ticket, out string rejection)
     {
+        if (_sessions.ManagedCopyImports.Blocker is { } importBlocker)
+        {
+            rejection = importBlocker;
+            return false;
+        }
         if (!_tickets.TryValidateCheckpointFile(ticket, out rejection))
         {
             return false;

@@ -41,6 +41,7 @@ internal sealed partial class OwnedWorldResumeTicketStore
         _ticketPath = Path.Combine(_runtimeDirectory, "owned-world-resume.json");
         WindowsCurrentUserSecurity.EnsureSecureDirectory(handoffDirectory);
         _handoffTicketPath = Path.Combine(handoffDirectory, "owned-world-resume.json");
+        ManagedCopyImports = new ManagedCopyImportStore(handoffDirectory);
         _bridgeInstanceId = bridgeInstanceId;
         _gameVersion = gameVersion;
         _logger = logger;
@@ -48,9 +49,57 @@ internal sealed partial class OwnedWorldResumeTicketStore
         _currentTicket = ReadFromDisk();
     }
 
-    public string? CurrentResumeToken => _currentTicket?.ResumeToken;
+    internal ManagedCopyImportStore ManagedCopyImports { get; }
 
-    public bool HasCurrentTicket => _currentTicket is not null;
+    public string? CurrentResumeToken => _currentTicket is { } ticket && CanOpenPrimaryWithImportFence(ticket)
+        ? ticket.ResumeToken : null;
+
+    public bool HasCurrentTicket => CurrentResumeToken is not null;
+
+    internal bool CanOpenPrimaryWithImportFence(OwnedWorldResumeTicket ticket)
+    {
+        if (!ManagedCopyImports.AllowsSavedPrimaryOpen(ticket.OwnedSaveName)) return false;
+        if (ticket.ManagedCopyImportActionId is null) return true;
+        return FindImportReceipt(ticket) is not null;
+    }
+
+    internal bool MatchesManagedCopyBaseline(OwnedWorldResumeTicket ticket, OwnedSaveRecoveryLease lease)
+    {
+        if (FindImportReceipt(ticket) is not { } receipt || receipt.CopyFingerprint != lease.ContentFingerprint
+            || !lease.IsBoundToPath(receipt.Intent.Destination) || !lease.IsBoundToIdentity(ticket.OwnedSaveName)
+            || !lease.Prefix.MatchesExpectedIdentity || lease.Prefix.GameTick != ticket.MinimumGameTick
+            || lease.Prefix.GameVersion != ticket.GameVersion || !lease.Prefix.Peaceful)
+            return false;
+        var path = receipt.Intent.Destination;
+        ManagedCopyImport.ValidateDestination(Path.GetDirectoryName(path)!, path, expectFile: true);
+        return true;
+    }
+
+    private ManagedCopyImportRecord? FindImportReceipt(OwnedWorldResumeTicket ticket)
+    {
+        if (ticket.ManagedCopyImportActionId is null) return null;
+        var completed = ManagedCopyImports.FindCompleted(ticket.ManagedCopyImportActionId);
+        return completed is not null && completed.TicketDigest == HashToken(ticket.ResumeToken)
+            && completed.Intent.CopyName == ticket.OwnedSaveName && completed.Intent.SessionId == ticket.SourceSessionId
+            && completed.Intent.GameVersion == ticket.GameVersion && completed.Intent.PlanetId == ticket.ExpectedPlanetId
+            && completed.Intent.SavedTick == ticket.MinimumGameTick ? completed : null;
+    }
+
+    internal string ArmFromManagedCopyImport(ManagedCopyImportIntent intent, OwnedWorldGameplayJournalCheckpoint checkpoint)
+    {
+        if (ManagedCopyImports.Pending is not { Stage: ManagedCopyImportStages.JournalReady } pending
+            || !ReferenceEquals(pending.Intent, intent) || _gameVersion != intent.GameVersion
+            || !GameplayJournalIdentity.MatchesImportBaseline(checkpoint, intent.CopyName, intent.SavedTick))
+            throw new InvalidOperationException("The exact pending import and durable journal baseline are required.");
+        Arm(intent.CopyName, intent.SessionId, intent.PlanetId, intent.SavedTick, checkpoint,
+            quarantineActionId: string.Empty, managedCopyImportActionId: intent.ActionId);
+        var armed = _currentTicket!;
+        var persisted = ReadFromDisk();
+        if (persisted is null || PluginJson.Serialize(persisted) != PluginJson.Serialize(armed)
+            || !TryValidateGameplayJournalContinuity(persisted, true, out _, out _))
+            throw new IOException("The exact protected import recovery ticket could not be read back with its journal.");
+        return HashToken(armed.ResumeToken);
+    }
 
     public void ArmFromHealthySavedOwnedSession(
         string ownedSaveName,
@@ -96,7 +145,7 @@ internal sealed partial class OwnedWorldResumeTicketStore
         long minimumGameTick,
         OwnedWorldGameplayJournalCheckpoint gameplayJournalCheckpoint,
         string quarantineActionId, bool savedWorldOpenOnly = false,
-        long? observedProgressGameTickFloor = null)
+        long? observedProgressGameTickFloor = null, string? managedCopyImportActionId = null)
     {
         if (string.IsNullOrWhiteSpace(ownedSaveName)
             || string.IsNullOrWhiteSpace(sessionId)
@@ -133,6 +182,7 @@ internal sealed partial class OwnedWorldResumeTicketStore
             QuarantineActionId = quarantineActionId,
             SavedWorldOpenOnly = savedWorldOpenOnly ? true : (bool?)null,
             ObservedProgressGameTickFloor = observedProgressGameTickFloor,
+            ManagedCopyImportActionId = managedCopyImportActionId,
             IssuedAtUtc = issuedAt,
             ExpiresAtUtc = issuedAt.AddHours(24),
         };
@@ -172,7 +222,8 @@ internal sealed partial class OwnedWorldResumeTicketStore
             return false;
         }
 
-        if (candidate.SavedWorldOpenOnly == true || candidate.ObservedProgressGameTickFloor.HasValue || IsConsumed(candidate.ResumeToken)
+        if (!CanOpenPrimaryWithImportFence(candidate)
+            || candidate.SavedWorldOpenOnly == true || candidate.ObservedProgressGameTickFloor.HasValue || IsConsumed(candidate.ResumeToken)
             || candidate.Version != TicketVersion
             || !FixedTimeEquals(candidate.ResumeToken, resumeToken)
             || !string.Equals(candidate.GameVersion, _gameVersion, StringComparison.Ordinal)
@@ -1098,6 +1149,9 @@ internal sealed class OwnedWorldResumeTicket
     public long MinimumGameTick { get; set; }
 
     public OwnedWorldGameplayJournalCheckpoint? GameplayJournalCheckpoint { get; set; }
+
+    [Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    public string? ManagedCopyImportActionId { get; set; }
 
     public string QuarantineActionId { get; set; } = string.Empty;
 

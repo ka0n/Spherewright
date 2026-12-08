@@ -9,6 +9,7 @@ internal sealed partial class GameSessionTracker
     private List<WriteBlocker> CreateWriteBlockers(string peacefulState)
     {
         var blockers = new List<WriteBlocker>();
+        if (CreateManagedCopyImportBlocker() is { } importBlocker) blockers.Add(importBlocker);
         if (_flightCheckpoints.VoyagerJourney?.ReturnOnlyScopeActive == true)
             blockers.Add(new WriteBlocker { Code = VoyagerReturnOnlyRecoveryPolicy.ScopeBlocker,
                 Message = VoyagerReturnOnlyRecoveryPolicy.ScopeMessage });

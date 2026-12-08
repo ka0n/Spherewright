@@ -7,6 +7,8 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Spherewright.Contracts\Spherewright.Contracts.csproj" />
+    <InternalsVisibleTo Include="Spherewright.Plugin" />
+    <InternalsVisibleTo Include="Spherewright.Bridge.Core.Tests" />
   </ItemGroup>
 </Project>
 
