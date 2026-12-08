@@ -13,6 +13,7 @@ internal sealed partial class GameSessionTracker
             error = creationBlocker.Message;
             return false;
         }
+        if (ManagedCopyImports.Blocker is { } importBlocker) { error = importBlocker; return false; }
         if (preservation is not null && !ValidatePausedOwnedSave(preservation, out error)) return false;
         if (preservation is null && !RemoteResumeAllowsPrimaryResave())
         { error = "remote_resume_strict_idle_admission_pending_or_unproved"; return false; }

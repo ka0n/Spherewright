@@ -54,6 +54,16 @@ namespace Spherewright.Plugin.Security
                 if (count >= 2) throw new IOException("Test-only second secure-write failure injection.");
             }
 
+            if (File.Exists(Path.Combine(directory, ".test-only-mismatch-import-ticket")))
+            {
+                var payload = Newtonsoft.Json.Linq.JObject.Parse(System.Text.Encoding.UTF8.GetString(content));
+                if ((string?)payload["managedCopyImportActionId"] is not null)
+                {
+                    payload["minimumGameTick"] = (long)payload["minimumGameTick"]! + 1;
+                    content = System.Text.Encoding.UTF8.GetBytes(payload.ToString());
+                }
+            }
+
             using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
             stream.Write(content, 0, content.Length);
             stream.Flush(true);

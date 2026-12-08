@@ -127,11 +127,22 @@ public sealed partial class FlightStartCoordinatorIntegrationTests
     {
         using var f = new Fixture(sameStar: true);
         var newWorld = new TestWorldCoordinator(true, 60, 30, 32, f.Sessions);
-        var import = new UserSaveImportCoordinator(true, true, 60, 30, 32, f.Sessions);
+        var import = new UserSaveImportCoordinator(true, true, 60, 30, 32, f.Sessions,
+            (_, _) => throw new InvalidOperationException("The fenced import must not reach journal publication."));
         var newWorldRequest = new Spherewright.Contracts.Testing.PrepareTestWorldRequest { GalaxySeed = 123, StarCount = 32 };
         var newWorldPlan = newWorld.PrepareOnMainThread(newWorldRequest).Value!;
         var importRequest = new PrepareUserSaveImportRequest { ExpectedRevision = f.Sessions.Revision };
-        var importPlan = import.PrepareOnMainThread(f.Action.SessionId, importRequest).Value!;
+        var previousWorld = GameMain.data;
+        PreparedUserSaveImportPlan importPlan;
+        try
+        {
+            f.Sessions.IsCurrentSessionOwned = false;
+            GameMain.data = new() { gameName = "synthetic-unowned", localLoadedPlanetFactory = new object() };
+            var preparedImport = import.PrepareOnMainThread(f.Action.SessionId, importRequest);
+            Assert.True(preparedImport.Success, preparedImport.Error?.Message);
+            importPlan = preparedImport.Value!;
+        }
+        finally { GameMain.data = previousWorld; }
         var ticket = f.Store.CreateDraft(Fixture.Identity, f.Action.SessionId, 7, 101, 201, "player", "star");
         ticket.SavedGameTick = GameMain.gameTick;
         f.Store.BeginCreation(new FlightCheckpointCreation(ticket, GameSave.SavePath(ticket.CheckpointSaveName),
@@ -140,7 +151,8 @@ public sealed partial class FlightStartCoordinatorIntegrationTests
         foreach (var idle in new[] { true, false })
         {
             var status = f.Sessions.DiscloseCheckpointCreationFenceForTest(idle);
-            Assert.Equal(FlightCheckpointStore.PendingCreationBlockerMessage, Assert.Single(status.WriteBlockers).Message);
+            Assert.Contains(status.WriteBlockers, blocker => blocker.Message == FlightCheckpointStore.PendingCreationBlockerMessage);
+            Assert.Contains(status.WriteBlockers, blocker => blocker.Message == GameSessionTracker.ManagedCopyWriterUnavailable);
             Assert.DoesNotContain("new-game.create", status.Capabilities);
             Assert.DoesNotContain("user-save.import.prepare", status.Capabilities);
             Assert.Contains(idle ? "owned-game.resume" : "session.safe-status", status.Capabilities);

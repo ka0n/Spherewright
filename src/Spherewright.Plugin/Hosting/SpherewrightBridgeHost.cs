@@ -96,18 +96,19 @@ internal sealed class SpherewrightBridgeHost : IDisposable
             resumeTickets,
             flightCheckpoints,
             logger);
+        var gameplayJournalManager = new GameplayJournalManager(
+            configuration.RuntimeDescriptorDirectory,
+            gameVersion,
+            sessionTracker,
+            logger);
         var userSaveImportCoordinator = new UserSaveImportCoordinator(
             configuration.AllowUserSaveImport,
             configuration.AllowWrites,
             configuration.PlanTokenLifetimeSeconds,
             configuration.IdempotencyRetentionMinutes,
             configuration.MaxIdempotencyEntriesPerSession,
-            sessionTracker);
-        var gameplayJournalManager = new GameplayJournalManager(
-            configuration.RuntimeDescriptorDirectory,
-            gameVersion,
             sessionTracker,
-            logger);
+            gameplayJournalManager.AttachManagedCopyBaselineOnMainThread);
         var overseerLogisticsProgressStore = new OverseerLogisticsProgressStore(
             configuration.RuntimeDescriptorDirectory,
             gameVersion,

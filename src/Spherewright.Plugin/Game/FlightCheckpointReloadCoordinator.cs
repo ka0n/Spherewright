@@ -175,6 +175,7 @@ internal sealed class FlightCheckpointReloadCoordinator
 
     private GameCallResult<CheckpointVerification>? CaptureVerification(string reloadToken)
     {
+        if (_sessions.ManagedCopyImports.Blocker is not null) return null;
         if (!_tickets.TryGetActiveTicket(reloadToken, out var ticket, out _) || ticket is null
             || ticket.VoyagerJourneyId is not null || !Guid.TryParseExact(ticket.CheckpointId, "N", out _)
             || ticket.CheckpointSaveName != FlightCheckpointStore.GeneratedCheckpointPrefix + ticket.CheckpointId
@@ -708,6 +709,11 @@ internal sealed class FlightCheckpointReloadCoordinator
 
     private bool TryValidateReloadContext(FlightCheckpointTicket ticket, out string rejection, bool verifyFile)
     {
+        if (_sessions.ManagedCopyImports.Blocker is { } importBlocker)
+        {
+            rejection = importBlocker;
+            return false;
+        }
         if (verifyFile && !_tickets.TryValidateCheckpointFile(ticket, out rejection))
         {
             return false;

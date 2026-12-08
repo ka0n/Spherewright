@@ -38,7 +38,7 @@ Results leave the main thread only as Spherewright-owned deep copies. Background
 
 ## Ownership and durable evidence
 
-Creation provenance or an explicitly confirmed adoption binds the exact owned world. An unrelated loaded session exposes restricted status and import availability without save/player/planet/factory content. Import prepares against the exact current process/session/revision/`GameData`, then requires subsequent conversation confirmation before a normal save creates a new owned copy. The original identity is never a public save selector.
+Creation provenance or an explicitly confirmed adoption binds the exact owned world. An unrelated loaded session exposes restricted status without save, player, planet or factory content. Managed-copy import binds the exact prepared world and subsequent consent. The protected pending fence precedes any native mutation. Verified copy lineage, Journal baseline and protected ticket precede durable completion and owned authority. The current host disables native import dispatch pending an exclusive writer. [Durable managed-copy import](managed-copy-import.md)
 
 The durable Gameplay Journal records events from its declared tracking boundary. Attached existing worlds keep incomplete historical coverage; missing earlier events are not reconstructed. Resume validates the original Journal checkpoint before and after adoption. Its immutable origin, effective native version and bounded durable version transitions remain distinct.
 

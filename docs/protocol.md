@@ -440,7 +440,7 @@ Wind recovery binds the inspected endpoint/player hashes and complete native pow
 
 For remote LastExit continuation, optional Prepared `successfulFlightWitnessRetiredAtGameTick` discloses a successful outbound checkpoint retired by covering primary progress. This is historical provenance only: the exact original successful action/checkpoint/Journey/Journal remain bound, inconsistent failure/reload/retirement facts reject, and the full fixed LastExit must still cover the current primary and ticket minimum. The retirement record is included in the fresh evidence commitment and confirmation digest. No checkpoint load capability, authority or budget is renewed.
 
-Import prepare binds restricted current session/revision without content. Only a subsequent explicit reply permits confirmation/boundary attestations and normal-save copy/adoption. The original is not request-addressable.
+Import prepare binds the restricted current session and revision without content. Commit requires a subsequent explicit reply and both existing acknowledgements. Prepare discloses the unavailable exclusive native writer and commit refuses before dispatch in the current host. A readable pending record preserves the original action for status and exact-key replay across restart. Successful import requires verified held-copy lineage, the durable Journal baseline and protected ticket before ownership publication. [Durable managed-copy import](managed-copy-import.md)
 
 Resume uses the current protected token. At the menu `gameLoaded=false` is expected: fresh prepare checks native preload/menu/no-loader, exact source and Journal without loading. Availability alone proves neither valid expiry nor final readiness.
 

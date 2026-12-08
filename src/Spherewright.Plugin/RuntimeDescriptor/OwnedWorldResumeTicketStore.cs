@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using BepInEx.Logging;
 using Spherewright.Bridge.Core.Safety;
+using Spherewright.Contracts.Sessions;
 using Spherewright.Plugin.Game;
 using Spherewright.Plugin.Security;
 using Spherewright.Plugin.Transport;
@@ -41,6 +42,7 @@ internal sealed partial class OwnedWorldResumeTicketStore
         _ticketPath = Path.Combine(_runtimeDirectory, "owned-world-resume.json");
         WindowsCurrentUserSecurity.EnsureSecureDirectory(handoffDirectory);
         _handoffTicketPath = Path.Combine(handoffDirectory, "owned-world-resume.json");
+        ManagedCopyImports = new ManagedCopyImportStore(handoffDirectory);
         _bridgeInstanceId = bridgeInstanceId;
         _gameVersion = gameVersion;
         _logger = logger;
@@ -48,9 +50,63 @@ internal sealed partial class OwnedWorldResumeTicketStore
         _currentTicket = ReadFromDisk();
     }
 
-    public string? CurrentResumeToken => _currentTicket?.ResumeToken;
+    internal ManagedCopyImportStore ManagedCopyImports { get; }
 
-    public bool HasCurrentTicket => _currentTicket is not null;
+    public string? CurrentResumeToken => _currentTicket is { } ticket && CanOpenPrimaryWithImportFence(ticket)
+        ? ticket.ResumeToken : null;
+
+    public bool HasCurrentTicket => CurrentResumeToken is not null;
+
+    internal bool CanOpenPrimaryWithImportFence(OwnedWorldResumeTicket ticket)
+    {
+        if (!ManagedCopyImports.AllowsSavedPrimaryOpen(ticket.OwnedSaveName)) return false;
+        if (ticket.ManagedCopyImportActionId is null) return true;
+        return FindImportReceipt(ticket) is not null;
+    }
+
+    internal static bool SupportsInitialManagedCopyMode(string mode) =>
+        mode is OwnedWorldResumeModes.Default or OwnedWorldResumeModes.OpenSavedPrimary
+            or OwnedWorldResumeModes.ReauthorizeExpiredPrimary or OwnedWorldResumeModes.ReauthorizeVersionChangedPrimary;
+
+    internal bool AllowsManagedCopyPrimary(OwnedWorldResumeTicket ticket, OwnedSaveRecoveryLease? lease,
+        bool allowLaterSavedPrimary)
+    {
+        if (ticket.ManagedCopyImportActionId is null) return true;
+        if (FindImportReceipt(ticket) is not { } receipt || lease is null
+            || !lease.IsBoundToPath(receipt.Intent.Destination) || !lease.IsBoundToIdentity(ticket.OwnedSaveName)
+            || !lease.Prefix.MatchesExpectedIdentity || lease.Prefix.GameVersion != ticket.GameVersion
+            || !lease.Prefix.Peaceful)
+            return false;
+        var savedTick = lease.Prefix.GameTick;
+        if (savedTick < receipt.Intent.SavedTick
+            || (savedTick == receipt.Intent.SavedTick
+                ? receipt.CopyFingerprint != lease.ContentFingerprint : !allowLaterSavedPrimary))
+            return false;
+        var path = receipt.Intent.Destination;
+        ManagedCopyImport.ValidateDestination(Path.GetDirectoryName(path)!, path, expectFile: true);
+        return true;
+    }
+
+    private ManagedCopyImportRecord? FindImportReceipt(OwnedWorldResumeTicket ticket)
+    {
+        if (ticket.ManagedCopyImportActionId is null) return null;
+        var completed = ManagedCopyImports.FindCompleted(ticket.ManagedCopyImportActionId);
+        return completed is not null && completed.TicketDigest == HashToken(ticket.ResumeToken)
+            && completed.Intent.CopyName == ticket.OwnedSaveName && completed.Intent.SessionId == ticket.SourceSessionId
+            && completed.Intent.GameVersion == ticket.GameVersion && completed.Intent.PlanetId == ticket.ExpectedPlanetId
+            && completed.Intent.SavedTick == ticket.MinimumGameTick ? completed : null;
+    }
+
+    internal string ArmFromManagedCopyImport(ManagedCopyImportIntent intent, OwnedWorldGameplayJournalCheckpoint checkpoint)
+    {
+        if (ManagedCopyImports.Pending is not { Stage: ManagedCopyImportStages.JournalReady } pending
+            || !ReferenceEquals(pending.Intent, intent) || _gameVersion != intent.GameVersion
+            || !GameplayJournalIdentity.MatchesImportBaseline(checkpoint, intent.CopyName, intent.SavedTick))
+            throw new InvalidOperationException("The exact pending import and durable journal baseline are required.");
+        var armed = Arm(intent.CopyName, intent.SessionId, intent.PlanetId, intent.SavedTick, checkpoint,
+            quarantineActionId: string.Empty, managedCopyImportActionId: intent.ActionId);
+        return HashToken(armed.ResumeToken);
+    }
 
     public void ArmFromHealthySavedOwnedSession(
         string ownedSaveName,
@@ -89,14 +145,14 @@ internal sealed partial class OwnedWorldResumeTicketStore
         _logger.LogInfo("Spherewright armed a one-time exact quarantine-recovery ticket");
     }
 
-    private void Arm(
+    private OwnedWorldResumeTicket Arm(
         string ownedSaveName,
         string sessionId,
         int planetId,
         long minimumGameTick,
         OwnedWorldGameplayJournalCheckpoint gameplayJournalCheckpoint,
         string quarantineActionId, bool savedWorldOpenOnly = false,
-        long? observedProgressGameTickFloor = null)
+        long? observedProgressGameTickFloor = null, string? managedCopyImportActionId = null)
     {
         if (string.IsNullOrWhiteSpace(ownedSaveName)
             || string.IsNullOrWhiteSpace(sessionId)
@@ -133,10 +189,19 @@ internal sealed partial class OwnedWorldResumeTicketStore
             QuarantineActionId = quarantineActionId,
             SavedWorldOpenOnly = savedWorldOpenOnly ? true : (bool?)null,
             ObservedProgressGameTickFloor = observedProgressGameTickFloor,
+            ManagedCopyImportActionId = managedCopyImportActionId,
             IssuedAtUtc = issuedAt,
             ExpiresAtUtc = issuedAt.AddHours(24),
         };
-        Persist(ticket);
+        Persist(ticket, requireBothReplicas: managedCopyImportActionId is not null);
+        if (managedCopyImportActionId is not null)
+        {
+            var expected = PluginJson.Serialize(ticket);
+            if (ReadFromPath(_ticketPath) is not { } runtime || PluginJson.Serialize(runtime) != expected
+                || ReadFromPath(_handoffTicketPath) is not { } handoff || PluginJson.Serialize(handoff) != expected
+                || !TryValidateGameplayJournalContinuity(ticket, true, out _, out _))
+                throw new IOException("Both exact protected import recovery ticket replicas and their journal are required.");
+        }
         _currentTicket = ticket;
         _currentTicketPath = null;
         foreach (var supersededToken in supersededTokens.Where(token =>
@@ -150,6 +215,7 @@ internal sealed partial class OwnedWorldResumeTicketStore
             DeleteTicketReplicaIfMatching(_ticketPath, supersededToken);
             DeleteTicketReplicaIfMatching(_handoffTicketPath, supersededToken);
         }
+        return ticket;
     }
 
     public bool TryGetActiveTicket(
@@ -172,7 +238,8 @@ internal sealed partial class OwnedWorldResumeTicketStore
             return false;
         }
 
-        if (candidate.SavedWorldOpenOnly == true || candidate.ObservedProgressGameTickFloor.HasValue || IsConsumed(candidate.ResumeToken)
+        if (!CanOpenPrimaryWithImportFence(candidate)
+            || candidate.SavedWorldOpenOnly == true || candidate.ObservedProgressGameTickFloor.HasValue || IsConsumed(candidate.ResumeToken)
             || candidate.Version != TicketVersion
             || !FixedTimeEquals(candidate.ResumeToken, resumeToken)
             || !string.Equals(candidate.GameVersion, _gameVersion, StringComparison.Ordinal)
@@ -952,7 +1019,7 @@ internal sealed partial class OwnedWorldResumeTicketStore
         }
     }
 
-    private void Persist(OwnedWorldResumeTicket ticket)
+    private void Persist(OwnedWorldResumeTicket ticket, bool requireBothReplicas = false)
     {
         WindowsCurrentUserSecurity.EnsureSecureDirectory(_runtimeDirectory);
         var handoffDirectory = Path.GetDirectoryName(_handoffTicketPath)
@@ -975,6 +1042,8 @@ internal sealed partial class OwnedWorldResumeTicketStore
 
         if (!runtimePersisted || !handoffPersisted)
         {
+            if (requireBothReplicas)
+                throw new IOException("Both protected import recovery ticket replicas must be persisted.");
             _logger.LogWarning("Spherewright armed the resume ticket with one durable replica; startup generation selection will prefer the newest surviving ticket");
         }
     }
@@ -1098,6 +1167,9 @@ internal sealed class OwnedWorldResumeTicket
     public long MinimumGameTick { get; set; }
 
     public OwnedWorldGameplayJournalCheckpoint? GameplayJournalCheckpoint { get; set; }
+
+    [Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    public string? ManagedCopyImportActionId { get; set; }
 
     public string QuarantineActionId { get; set; } = string.Empty;
 

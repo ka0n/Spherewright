@@ -17,12 +17,4 @@ public static class UserSaveImportSafetyPolicy
         && expectedRevision == currentRevision
         && expectedGameData is not null
         && ReferenceEquals(expectedGameData, currentGameData);
-
-    public static bool HasVerifiedCopyHeader(
-        bool saveReturnedTrue,
-        long expectedGameTick,
-        long? headerGameTick) =>
-        saveReturnedTrue
-        && expectedGameTick >= 0
-        && headerGameTick == expectedGameTick;
 }

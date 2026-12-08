@@ -58,29 +58,4 @@ public sealed class UserSaveImportSafetyPolicyTests
             preparedData,
             new object()));
     }
-
-    [Theory]
-    [InlineData(false, 900L, 900L)]
-    [InlineData(true, 900L, null)]
-    [InlineData(true, 900L, 899L)]
-    [InlineData(true, 900L, 901L)]
-    public void HasVerifiedCopyHeader_RejectsUnprovedCopy(
-        bool saveReturnedTrue,
-        long expectedGameTick,
-        long? headerGameTick)
-    {
-        Assert.False(UserSaveImportSafetyPolicy.HasVerifiedCopyHeader(
-            saveReturnedTrue,
-            expectedGameTick,
-            headerGameTick));
-    }
-
-    [Fact]
-    public void HasVerifiedCopyHeader_AcceptsExactTickAfterSuccessfulSave()
-    {
-        Assert.True(UserSaveImportSafetyPolicy.HasVerifiedCopyHeader(
-            saveReturnedTrue: true,
-            expectedGameTick: 900,
-            headerGameTick: 900));
-    }
 }

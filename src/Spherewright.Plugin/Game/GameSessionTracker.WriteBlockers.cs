@@ -27,10 +27,12 @@ internal sealed partial class GameSessionTracker
 
     private List<string> CreateIdleCapabilities()
     {
-        var capabilities = new List<string> { "bridge.status", "owned-game.resume", "action.read" };
-        if (GetCheckpointCreationBlocker(CheckpointCreationOperation.NewWorld) is null)
+        var capabilities = new List<string> { "bridge.status", "action.read" };
+        if (ManagedCopyImports.Blocker is null || _resumeTickets?.HasCurrentTicket == true)
+            capabilities.Insert(1, "owned-game.resume");
+        if (ManagedCopyImports.Blocker is null && GetCheckpointCreationBlocker(CheckpointCreationOperation.NewWorld) is null)
             capabilities.Insert(1, "new-game.create");
-        if (_flightCheckpoints.HasCurrentTicket)
+        if (ManagedCopyImports.Blocker is null && _flightCheckpoints.HasCurrentTicket)
             capabilities.Add("flight-checkpoint.reload");
         return capabilities;
     }
@@ -38,15 +40,26 @@ internal sealed partial class GameSessionTracker
     private List<string> CreateUnownedCapabilities()
     {
         var capabilities = new List<string> { "bridge.status", "session.safe-status" };
-        if (_userSaveImportConfigured && _writeHealth == WriteHealthStates.Healthy
+        if (ManagedCopyImports.Blocker is not null) capabilities.Add("action.read");
+        if (_userSaveImportConfigured && ManagedCopyWriterAvailable && WriteHealth == WriteHealthStates.Healthy
             && GetCheckpointCreationBlocker(CheckpointCreationOperation.ManagedCopyImport) is null)
             capabilities.Add("user-save.import.prepare");
         return capabilities;
     }
 
+    private List<WriteBlocker> CreateRestrictedWriteBlockers()
+    {
+        var blockers = new List<WriteBlocker>();
+        if (CreateManagedCopyImportBlocker() is { } blocker) blockers.Add(blocker);
+        else if (_userSaveImportConfigured && !ManagedCopyWriterAvailable)
+            blockers.Add(new WriteBlocker { Code = BridgeErrorCodes.ActionRejected, Message = ManagedCopyWriterUnavailable });
+        return blockers;
+    }
+
     private List<WriteBlocker> CreateWriteBlockers(string peacefulState)
     {
         var blockers = new List<WriteBlocker>();
+        if (CreateManagedCopyImportBlocker() is { } importBlocker) blockers.Add(importBlocker);
         if (_flightCheckpoints.VoyagerJourney?.ReturnOnlyScopeActive == true)
             blockers.Add(new WriteBlocker { Code = VoyagerReturnOnlyRecoveryPolicy.ScopeBlocker,
                 Message = VoyagerReturnOnlyRecoveryPolicy.ScopeMessage });

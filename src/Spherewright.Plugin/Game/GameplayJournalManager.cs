@@ -298,7 +298,7 @@ internal sealed class GameplayJournalManager : IDisposable
 
             if (document is null)
             {
-                document = CreateDocument(journalId, identityHash);
+                document = CreateDocument(journalId, identityHash, _sessions.CurrentOwnedSessionStartedAsNewGame, GameMain.gameTick);
             }
 
             if (migrating)
@@ -366,10 +366,34 @@ internal sealed class GameplayJournalManager : IDisposable
         }
     }
 
-    private GameplayJournalDocument CreateDocument(string journalId, string identityHash)
+    internal static bool CanCaptureManagedCopyBaselineOnMainThread() =>
+        GameMain.history?.techStates is not null
+        && GameMain.data?.statistics?.production?.factoryStatPool is not null
+        && LDB.recipes?.dataArray is not null && LDB.items?.dataArray is not null;
+
+    internal OwnedWorldGameplayJournalCheckpoint AttachManagedCopyBaselineOnMainThread(string copyName, long savedTick)
     {
-        var fromNewGame = _sessions.CurrentOwnedSessionStartedAsNewGame;
-        var gameTick = GameMain.gameTick;
+        if (_sessions.IsCurrentSessionOwned || GameMain.gameTick != savedTick || !CanCaptureManagedCopyBaselineOnMainThread())
+            throw new InvalidOperationException("Import journal attachment requires the unpublished world at the save boundary.");
+        var identity = GameplayJournalIdentity.HashOwnedSaveIdentity(copyName);
+        var document = CreateDocument(identity, identity, fromNewGame: false, savedTick);
+        document.HistoricalProductionLineItemIds = document.HistoricalProductionLineItemIds
+            .Concat(CaptureProductionLineRegisterCounts().Keys).Distinct().OrderBy(itemId => itemId).ToList();
+        WindowsCurrentUserSecurity.EnsureSecureDirectory(_journalDirectory);
+        PersistDocument(document, Path.Combine(_journalDirectory, $"gameplay-{identity}.json"), replace: false);
+        return new OwnedWorldGameplayJournalCheckpoint
+        {
+            Version = OwnedWorldGameplayJournalCheckpoint.CurrentVersion,
+            JournalId = document.JournalId,
+            TrackingMode = document.TrackingMode,
+            HistoricalCoverageComplete = document.HistoricalCoverageComplete,
+            TrackingStartedAtGameTick = document.TrackingStartedAtGameTick,
+            MinimumDurableThroughSequence = 0,
+        };
+    }
+
+    private GameplayJournalDocument CreateDocument(string journalId, string identityHash, bool fromNewGame, long gameTick)
+    {
         var document = new GameplayJournalDocument
         {
             Version = DocumentVersion,
@@ -620,22 +644,9 @@ internal sealed class GameplayJournalManager : IDisposable
             return false;
         }
 
-        var temporaryPath = Path.Combine(
-            _journalDirectory,
-            $".gameplay-{Guid.NewGuid():N}.tmp");
         try
         {
-            var content = new UTF8Encoding(false).GetBytes(PluginJson.Serialize(_document));
-            WindowsCurrentUserSecurity.WriteSecureNewFile(temporaryPath, content);
-            if (File.Exists(_activePath))
-            {
-                File.Replace(temporaryPath, _activePath, null, true);
-            }
-            else
-            {
-                File.Move(temporaryPath, _activePath);
-            }
-
+            PersistDocument(_document, _activePath!, replace: true);
             _pendingPersist = false;
             _persistenceError = null;
             _durableThroughSequence = _document.Entries
@@ -653,6 +664,18 @@ internal sealed class GameplayJournalManager : IDisposable
             _persistenceError = exception.GetType().Name;
             _logger.LogError($"Spherewright gameplay journal persistence failed ({_persistenceError})");
             return false;
+        }
+    }
+
+    private void PersistDocument(GameplayJournalDocument document, string path, bool replace)
+    {
+        var temporaryPath = Path.Combine(_journalDirectory, $".gameplay-{Guid.NewGuid():N}.tmp");
+        try
+        {
+            var content = new UTF8Encoding(false).GetBytes(PluginJson.Serialize(document));
+            WindowsCurrentUserSecurity.WriteSecureNewFile(temporaryPath, content);
+            if (replace && File.Exists(path)) File.Replace(temporaryPath, path, null, true);
+            else File.Move(temporaryPath, path);
         }
         finally
         {

@@ -58,7 +58,7 @@ Commit consumes the current credential once and records a bounded continuation u
 
 1. Read status, this resource and a fresh session/player snapshot. Verify `ownedBySpherewright`, exact session/planet/revision, peaceful evidence, `writeHealth`, durable Journal, accepted/in-flight actions and installed cohort. Explicitly name any failed field; preserve unknowns rather than replacing them with zero.
 2. At an idle menu use only the authorized advertised protected resume or normal new-world flow. Never guess/enumerate/pass a save name. New worlds use peaceful, 1×, non-sandbox native creation.
-3. A player-loaded world is restricted. Import requires exact-session prepare, its disclosure, a subsequent explicit user reply, then a normally saved independent owned copy. `attached_existing_save` does not claim pre-adoption history.
+3. A player-loaded world is restricted. Import requires exact-session prepare, its disclosure and a subsequent explicit user reply. The current host blocks commit pending a qualified exclusive writer. An unresolved import keeps its original action and write fence across restart. Journal coverage starts at adoption with `attached_existing_save`.
 4. If disabled, unowned or unhealthy, remain read-only until the documented flow succeeds. Native support or an earlier positive preview is not a grant.
 5. A Host restart is not a game restart; follow [reconnect rules](#restart-and-interplanetary-flight). Fresh evidence replaces stale observations; it never resets accepted counts or unresolved actions.
 
