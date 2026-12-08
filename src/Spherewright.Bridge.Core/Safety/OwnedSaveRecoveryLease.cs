@@ -9,12 +9,16 @@ public sealed class OwnedSaveRecoveryLease : IDisposable
     public const long MaximumFileBytes = 64L * 1024 * 1024;
     private readonly FileStream _stream;
     private readonly string _protectedIdentity;
+    private readonly Action? _releaseProtection;
+    private readonly object _disposeGate = new object();
+    private bool _disposed;
 
     internal OwnedSaveRecoveryLease(FileStream stream, OwnedSavePrefixEvidence prefix,
-        DateTimeOffset writtenAtUtc, string contentHash, string protectedIdentity)
+        DateTimeOffset writtenAtUtc, string contentHash, string protectedIdentity, Action? releaseProtection = null)
     {
         _stream = stream;
         _protectedIdentity = protectedIdentity;
+        _releaseProtection = releaseProtection;
         Prefix = prefix;
         WrittenAtUtc = writtenAtUtc;
         ContentFingerprint = "sha256:" + contentHash.ToLowerInvariant();
@@ -117,5 +121,14 @@ public sealed class OwnedSaveRecoveryLease : IDisposable
         }
     }
 
-    public void Dispose() => _stream.Dispose();
+    public void Dispose()
+    {
+        lock (_disposeGate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            try { _stream.Dispose(); }
+            finally { _releaseProtection?.Invoke(); }
+        }
+    }
 }

@@ -259,18 +259,18 @@ public sealed partial class LargeSaveVerificationWorkerTests : IDisposable
         await request.Completion.WaitAsync(TestTimeout);
 
         var acceptanceCalls = 0;
-        LargeSaveVerificationWorker.VerifiedCandidate? TakeOnce() => request.Take(_ =>
+        OwnedSaveRecoveryLease? TakeOnce() => request.Take(_ =>
         {
             Interlocked.Increment(ref acceptanceCalls);
             return true;
         });
-        LargeSaveVerificationWorker.VerifiedCandidate? first = null;
-        LargeSaveVerificationWorker.VerifiedCandidate? second = null;
+        OwnedSaveRecoveryLease? first = null;
+        OwnedSaveRecoveryLease? second = null;
         await Race(() => first = TakeOnce(), () => second = TakeOnce());
         using (first)
         using (second)
         {
-            var candidate = Assert.IsType<LargeSaveVerificationWorker.VerifiedCandidate>(first ?? second);
+            var candidate = Assert.IsType<OwnedSaveRecoveryLease>(first ?? second);
             Assert.True(first is null ^ second is null);
             Assert.Equal(1, acceptanceCalls);
 
@@ -423,8 +423,8 @@ public sealed partial class LargeSaveVerificationWorkerTests : IDisposable
         Fingerprints expected, string slot = Slot, CancellationToken cancellation = default, TimeSpan? age = null) =>
         Assert.IsType<LargeSaveVerificationWorker.Request>(TryStart(worker, expected, slot, cancellation, age));
 
-    private static LargeSaveVerificationWorker.VerifiedCandidate Take(LargeSaveVerificationWorker.Request request) =>
-        Assert.IsType<LargeSaveVerificationWorker.VerifiedCandidate>(request.Take(_ => true));
+    private static OwnedSaveRecoveryLease Take(LargeSaveVerificationWorker.Request request) =>
+        Assert.IsType<OwnedSaveRecoveryLease>(request.Take(_ => true));
 
     private Fingerprints WriteFixture(long length = 4096, string slot = Slot, string identity = Identity)
     {

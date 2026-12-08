@@ -93,13 +93,16 @@ public sealed class LargeSaveVerificationWorker
 
             var contentHash = HashFile(file, reservation, request);
             WindowsSaveSlot.RequireUnchanged(file, writtenAt);
-            var lease = new OwnedSaveRecoveryLease(file, prefix, writtenAt, contentHash, protectedIdentity);
-            if (!string.Equals(lease.Fingerprint, expectedFingerprint, StringComparison.Ordinal))
-                throw new InvalidDataException("The held save did not match the expected recovery fingerprint.");
-
-            var candidate = new VerifiedCandidate(this, request, slot, lease, reservation);
+            var lease = new OwnedSaveRecoveryLease(file, prefix, writtenAt, contentHash, protectedIdentity,
+                () => CloseAndRelease(request, slot, file: null, reservation));
             transferred = true;
-            request.Publish(candidate);
+            if (!string.Equals(lease.Fingerprint, expectedFingerprint, StringComparison.Ordinal))
+            {
+                lease.Dispose();
+                throw new InvalidDataException("The held save did not match the expected recovery fingerprint.");
+            }
+
+            request.Publish(lease);
         }
         finally
         {
@@ -181,7 +184,7 @@ public sealed class LargeSaveVerificationWorker
         private readonly CancellationToken _token;
         private readonly CancellationTokenRegistration _discardOnCancellation;
         private readonly Timer _expire;
-        private VerifiedCandidate? _pending;
+        private OwnedSaveRecoveryLease? _pending;
         private bool _disposed;
         private bool _deadlineReached;
         private long _bytesHashed;
@@ -216,7 +219,7 @@ public sealed class LargeSaveVerificationWorker
         internal void ReportHashed(long count) => Interlocked.Exchange(ref _bytesHashed, count);
         internal void SignalReleased() => _released.SetResult(true);
 
-        internal void Publish(VerifiedCandidate candidate)
+        internal void Publish(OwnedSaveRecoveryLease candidate)
         {
             lock (_gate)
             {
@@ -235,12 +238,12 @@ public sealed class LargeSaveVerificationWorker
         /// Transfers ownership once after the caller's synchronous acceptance check and a final age
         /// and cancellation check. Cancellation after transfer leaves disposal to the recipient.
         /// </summary>
-        public VerifiedCandidate? Take(Func<OwnedSavePrefixEvidence, bool> accept)
+        public OwnedSaveRecoveryLease? Take(Func<OwnedSavePrefixEvidence, bool> accept)
         {
             if (accept is null) throw new ArgumentNullException(nameof(accept));
             if (Completion.Status != TaskStatus.RanToCompletion) return null;
 
-            VerifiedCandidate? candidate;
+            OwnedSaveRecoveryLease? candidate;
             lock (_gate)
             {
                 candidate = _pending;
@@ -268,7 +271,7 @@ public sealed class LargeSaveVerificationWorker
 
         private void Discard()
         {
-            VerifiedCandidate? pending;
+            OwnedSaveRecoveryLease? pending;
             lock (_gate)
             {
                 pending = _pending;
@@ -299,42 +302,6 @@ public sealed class LargeSaveVerificationWorker
                 // Disposing its registration here can wait without holding that lock.
                 _expire.Dispose();
                 _discardOnCancellation.Dispose();
-            }
-        }
-    }
-
-    public sealed class VerifiedCandidate : IDisposable
-    {
-        private readonly object _gate = new object();
-        private readonly LargeSaveVerificationWorker _owner;
-        private readonly Request _request;
-        private readonly WindowsSaveSlot _slot;
-        private readonly OwnedSaveRecoveryLease _lease;
-        private readonly long _reserved;
-        private bool _disposed;
-
-        internal VerifiedCandidate(LargeSaveVerificationWorker owner, Request request, WindowsSaveSlot slot,
-            OwnedSaveRecoveryLease lease, long reserved)
-        {
-            _owner = owner;
-            _request = request;
-            _slot = slot;
-            _lease = lease;
-            _reserved = reserved;
-        }
-
-        public OwnedSavePrefixEvidence Prefix => _lease.Prefix;
-        public string ContentFingerprint => _lease.ContentFingerprint;
-        public string Fingerprint => _lease.Fingerprint;
-        public bool IsBoundToIdentity(string expectedIdentity) => _lease.IsBoundToIdentity(expectedIdentity);
-
-        public void Dispose()
-        {
-            lock (_gate)
-            {
-                if (_disposed) return;
-                _disposed = true;
-                _owner.CloseAndRelease(_request, _slot, _lease, _reserved);
             }
         }
     }

@@ -1,4 +1,5 @@
 using BepInEx.Logging;
+using Spherewright.Bridge.Core.Safety;
 using Spherewright.Contracts.Actions;
 using Spherewright.Contracts.Errors;
 using Spherewright.Contracts.Sessions;
@@ -398,6 +399,75 @@ public sealed class FlightCheckpointReloadCoordinatorIntegrationTests
         Assert.Equal(1, DSPGame.DispatchCalls);
     }
 
+    [Theory]
+    [InlineData("adopt")]
+    [InlineData("reject")]
+    [InlineData("handoff-failure")]
+    public async Task TrackerLeaseOwnsWorkerFileAncestorsAndReservation(string outcome)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var fixture = new Fixture(nativeWorldIdentity: true);
+        var ticket = fixture.Ticket;
+        var path = GameSave.SavePath(ticket.CheckpointSaveName);
+        var root = Path.GetDirectoryName(path)!;
+        var slot = Path.GetFileName(path);
+        var worker = new LargeSaveVerificationWorker(root, slot);
+        using var stop = new CancellationTokenSource();
+        using var request = Start();
+        await request.Completion.WaitAsync(TimeSpan.FromSeconds(15));
+        using var lease = Assert.IsType<OwnedSaveRecoveryLease>(request.Take(prefix => prefix.Peaceful));
+        using var primary = OwnedSaveRecoveryLease.Open(GameSave.SavePath(ticket.OwnedSaveName), ticket.OwnedSaveName);
+        Assert.True(lease.HasSameNativeWorldIdentity(primary));
+        Assert.True(lease.MatchesEmbeddedIdentity(ticket.OwnedSaveName));
+        Assert.Equal(ticket.CheckpointFileFingerprint, lease.Fingerprint);
+        Assert.Equal(File.GetLastWriteTimeUtc(path), lease.WrittenAtUtc.UtcDateTime);
+        Assert.Equal("sha256:" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(path)))
+            .ToLowerInvariant(), lease.ContentFingerprint);
+
+        if (outcome == "handoff-failure")
+        {
+            fixture.Sessions.ExpectNextSessionToBeLoadedFromFlightCheckpoint(ticket, primary);
+            try
+            {
+                Assert.Throws<InvalidOperationException>(() =>
+                    fixture.Sessions.ExpectNextSessionToBeLoadedFromFlightCheckpoint(ticket, lease));
+            }
+            finally
+            {
+                lease.Dispose();
+            }
+            Assert.Same(primary, fixture.Sessions.SourceLease);
+            fixture.Sessions.CancelExpectedFlightCheckpointSession();
+        }
+        else
+        {
+            fixture.Sessions.ExpectNextSessionToBeLoadedFromFlightCheckpoint(ticket, lease);
+            Assert.Same(lease, fixture.Sessions.SourceLease);
+            stop.Cancel();
+            request.Dispose();
+            Assert.False(request.Released.IsCompleted);
+            Assert.Throws<IOException>(() => File.OpenWrite(path).Dispose());
+            Assert.Throws<IOException>(() => Directory.Move(root, root + "-moved"));
+            if (outcome == "adopt") fixture.AdoptExactCheckpoint();
+            else fixture.Sessions.CancelExpectedFlightCheckpointSession();
+        }
+
+        lease.Dispose();
+        await request.Released.WaitAsync(TimeSpan.FromSeconds(15));
+        Assert.Null(fixture.Sessions.SourceLease);
+        using (File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
+        using var next = Start();
+        await next.Completion.WaitAsync(TimeSpan.FromSeconds(15));
+        using var pending = Start();
+        await pending.Completion.WaitAsync(TimeSpan.FromSeconds(15));
+        Assert.Null(worker.TryStart(slot, ticket.OwnedSaveName, ticket.SavedGameTick,
+            ticket.CheckpointFileFingerprint, CancellationToken.None, LargeSaveVerificationWorker.MaximumAge));
+
+        LargeSaveVerificationWorker.Request Start() => Assert.IsType<LargeSaveVerificationWorker.Request>(
+            worker.TryStart(slot, ticket.OwnedSaveName, ticket.SavedGameTick, ticket.CheckpointFileFingerprint,
+                stop.IsCancellationRequested ? CancellationToken.None : stop.Token, LargeSaveVerificationWorker.MaximumAge));
+    }
+
     private sealed class Fixture : IDisposable
     {
         internal const string SourceSessionId = "synthetic-flight-source-session";
@@ -419,7 +489,7 @@ public sealed class FlightCheckpointReloadCoordinatorIntegrationTests
         private string Handoff => Path.Combine(_root, "handoff");
         private string TicketPath => Path.Combine(Handoff, "flight-checkpoint.json");
 
-        internal Fixture()
+        internal Fixture(bool nativeWorldIdentity = false)
         {
             Directory.CreateDirectory(_root);
             GameSave.Root = _root;
@@ -432,8 +502,8 @@ public sealed class FlightCheckpointReloadCoordinatorIntegrationTests
             {
                 Store = ReopenStore();
                 Ticket = Store.CreateDraft(Identity, SourceSessionId, 1, 101, 201, "synthetic-player", "synthetic-star");
-                WriteSave(Ticket.OwnedSaveName, 90);
-                WriteSave(Ticket.CheckpointSaveName, 100);
+                WriteSave(Ticket.OwnedSaveName, 90, nativeWorldIdentity);
+                WriteSave(Ticket.CheckpointSaveName, 100, nativeWorldIdentity);
                 Store.PersistCompletedCheckpoint(Ticket, 100);
                 Assert.True(Store.TryMarkAttemptStarted(Ticket.CheckpointId, "synthetic-original-flight", 101, out _));
                 Assert.True(Store.TryMarkRecoveryRequired(Ticket.CheckpointId, "synthetic-original-flight", 120, out _));
@@ -517,7 +587,7 @@ public sealed class FlightCheckpointReloadCoordinatorIntegrationTests
         }
         internal void FailSecureWrites() => File.WriteAllText(Path.Combine(Handoff, ".test-only-fail-secure-write"), "synthetic failure");
         internal void AllowSecureWrites() => File.Delete(Path.Combine(Handoff, ".test-only-fail-secure-write"));
-        private static void WriteSave(string name, long tick)
+        private static void WriteSave(string name, long tick, bool nativeWorldIdentity = false)
         {
             using var fixture = OwnedSavePrefixReaderTests.Fixture(identity: Identity, patch: 23,
                 versionPatch: 35, versionBuild: 29151, gameDescVersion: 10);
@@ -527,6 +597,16 @@ public sealed class FlightCheckpointReloadCoordinatorIntegrationTests
             stream.Position = 36;
             using var writer = new BinaryWriter(stream);
             writer.Write(tick);
+            if (nativeWorldIdentity)
+            {
+                var world = new byte[44];
+                BitConverter.GetBytes(1L).CopyTo(world, 0);
+                BitConverter.GetBytes(64).CopyTo(world, 32);
+                stream.Position = stream.Length - sizeof(int);
+                writer.Write(world);
+                stream.Position = 6;
+                writer.Write(stream.Length);
+            }
         }
         public void Dispose()
         {

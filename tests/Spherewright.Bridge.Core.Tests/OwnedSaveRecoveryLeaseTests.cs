@@ -70,5 +70,47 @@ public sealed class OwnedSaveRecoveryLeaseTests : IDisposable
         Assert.Throws<InvalidDataException>(() => OwnedSaveRecoveryLease.Open(_path, Identity));
     }
 
+    [Fact]
+    public async Task ConcurrentDisposalWaitsForTheSingleCleanupEvenWhenCleanupThrows()
+    {
+        var timeout = TimeSpan.FromSeconds(15);
+        using var entered = new ManualResetEventSlim();
+        using var finish = new ManualResetEventSlim();
+        using var duplicateEntered = new ManualResetEventSlim();
+        var stream = File.OpenRead(_path);
+        var prefix = OwnedSavePrefixReader.Read(stream, Identity);
+        var cleanupCalls = 0;
+        var lease = new OwnedSaveRecoveryLease(stream, prefix, DateTimeOffset.UtcNow, "00", Identity, () =>
+        {
+            Interlocked.Increment(ref cleanupCalls);
+            entered.Set();
+            Assert.True(finish.Wait(timeout));
+            throw new IOException("Synthetic cleanup failure.");
+        });
+
+        var first = Task.Run(() => Assert.Throws<IOException>(lease.Dispose));
+        Task? duplicate = null;
+        try
+        {
+            Assert.True(entered.Wait(timeout));
+            duplicate = Task.Run(() =>
+            {
+                duplicateEntered.Set();
+                lease.Dispose();
+            });
+            Assert.True(duplicateEntered.Wait(timeout));
+            Assert.False(duplicate.IsCompleted);
+            using var reopened = File.Open(_path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        }
+        finally
+        {
+            finish.Set();
+        }
+
+        await first.WaitAsync(timeout);
+        await duplicate!.WaitAsync(timeout);
+        Assert.Equal(1, cleanupCalls);
+    }
+
     public void Dispose() => File.Delete(_path);
 }
