@@ -12,6 +12,7 @@ namespace Spherewright.Plugin.RuntimeDescriptor;
 internal sealed partial class FlightCheckpointStore
 {
     private const int TicketVersion = 2;
+    internal const string GeneratedCheckpointPrefix = "Spherewright_PreFlight_";
     private static readonly TimeSpan TicketLifetime = TimeSpan.FromHours(24);
     private readonly string _ticketPath;
     private readonly string _bridgeInstanceId;
@@ -124,7 +125,7 @@ internal sealed partial class FlightCheckpointStore
             Version = TicketVersion,
             CheckpointId = checkpointId,
             ReloadToken = CreateToken(),
-            CheckpointSaveName = "Spherewright_PreFlight_" + checkpointId,
+            CheckpointSaveName = GeneratedCheckpointPrefix + checkpointId,
             OwnedSaveName = ownedSaveName,
             SourceSessionId = sourceSessionId,
             SourceRevision = sourceRevision,
@@ -369,15 +370,19 @@ internal sealed partial class FlightCheckpointStore
         if (!IsReloadEligible(ticket) || !TryValidatePrimaryCoverage(ticket, out _))
             throw new InvalidDataException("The checkpoint is expired, retired or covered by a newer primary.");
         var lease = OwnedSaveRecoveryLease.Open(GameSave.SavePath(ticket.CheckpointSaveName), ticket.OwnedSaveName);
-        if (lease.Prefix.GameTick != ticket.SavedGameTick || !lease.Prefix.Peaceful
-            || !string.Equals(lease.Prefix.GameVersion, _gameVersion, StringComparison.Ordinal)
-            || !string.Equals(lease.Fingerprint, ticket.CheckpointFileFingerprint, StringComparison.Ordinal))
+        if (!MatchesCheckpointLease(ticket, lease))
         {
             lease.Dispose();
             throw new InvalidDataException("The exact pre-flight save no longer matches its protected full-file evidence.");
         }
         return lease;
     }
+
+    internal bool MatchesCheckpointLease(FlightCheckpointTicket ticket, OwnedSaveRecoveryLease lease) =>
+        lease.IsBoundToIdentity(ticket.OwnedSaveName) && lease.Prefix.MatchesExpectedIdentity
+        && lease.Prefix.GameTick == ticket.SavedGameTick && lease.Prefix.Peaceful
+        && string.Equals(lease.Prefix.GameVersion, _gameVersion, StringComparison.Ordinal)
+        && string.Equals(lease.Fingerprint, ticket.CheckpointFileFingerprint, StringComparison.Ordinal);
 
     private bool IsStructurallyValid(FlightCheckpointTicket? ticket) =>
         ticket is not null
@@ -386,7 +391,7 @@ internal sealed partial class FlightCheckpointStore
         && !string.IsNullOrWhiteSpace(ticket.CheckpointId)
         && !string.IsNullOrWhiteSpace(ticket.ReloadToken)
         && !string.IsNullOrWhiteSpace(ticket.CheckpointSaveName)
-        && ticket.CheckpointSaveName.StartsWith("Spherewright_PreFlight_", StringComparison.Ordinal)
+        && ticket.CheckpointSaveName.StartsWith(GeneratedCheckpointPrefix, StringComparison.Ordinal)
         && ticket.CheckpointSaveName.IndexOfAny(new[] { '/', '\\', ':' }) < 0
         && !string.IsNullOrWhiteSpace(ticket.OwnedSaveName)
         && !string.IsNullOrWhiteSpace(ticket.SourceSessionId)

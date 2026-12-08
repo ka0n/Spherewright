@@ -1129,11 +1129,8 @@ internal sealed class NamedPipeBridgeServer : IDisposable
                             break;
                         }
 
-                        await DispatchAndWriteAsync(
-                            pipe,
-                            header.RequestId,
-                            null,
-                            () => _flightCheckpointReloadCoordinator.PrepareOnMainThread(request.Payload),
+                        await WriteOperationResultAsync(pipe, header.RequestId, null,
+                            _flightCheckpointReloadCoordinator.PrepareAsync(_dispatcher, request.Payload, _readRequestTimeout, cancellationToken),
                             cancellationToken).ConfigureAwait(false);
                         break;
                     }
@@ -1146,11 +1143,8 @@ internal sealed class NamedPipeBridgeServer : IDisposable
                             break;
                         }
 
-                        await DispatchAndWriteAsync(
-                            pipe,
-                            header.RequestId,
-                            null,
-                            () => _flightCheckpointReloadCoordinator.CommitOnMainThread(request.Payload),
+                        await WriteOperationResultAsync(pipe, header.RequestId, null,
+                            _flightCheckpointReloadCoordinator.CommitAsync(_dispatcher, request.Payload, _readRequestTimeout, cancellationToken),
                             cancellationToken).ConfigureAwait(false);
                         break;
                     }
@@ -1259,6 +1253,12 @@ internal sealed class NamedPipeBridgeServer : IDisposable
             return;
         }
 
+        await WriteOperationResultAsync(pipe, requestId, sessionId, completion, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task WriteOperationResultAsync<T>(
+        Stream pipe, string requestId, string? sessionId, Task<GameCallResult<T>> completion, CancellationToken cancellationToken)
+    {
         GameCallResult<T> result;
         try
         {

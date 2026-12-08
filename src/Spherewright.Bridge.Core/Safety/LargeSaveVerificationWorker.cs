@@ -9,7 +9,7 @@ using System.Text;
 namespace Spherewright.Bridge.Core.Safety;
 
 /// <summary>
-/// Offline Windows verifier for caller-configured slots. Use one worker for the entire budget.
+/// Background Windows verifier for caller-configured slots. Use one worker for the entire budget.
 /// The caller selects the slot and supplies previously trusted recovery evidence.
 /// </summary>
 public sealed class LargeSaveVerificationWorker
@@ -21,7 +21,7 @@ public sealed class LargeSaveVerificationWorker
     public static readonly TimeSpan MaximumAge = TimeSpan.FromSeconds(30);
 
     private readonly object _gate = new object();
-    private readonly Dictionary<string, string> _paths;
+    private readonly Func<string, string?> _resolvePath;
     private readonly Action? _afterFirstChunk;
     private bool _running;
     private int _outstanding;
@@ -37,10 +37,38 @@ public sealed class LargeSaveVerificationWorker
             throw new PlatformNotSupportedException("Large-save verification requires Windows sharing semantics.");
         if (fixedSlots is null || fixedSlots.Length == 0)
             throw new ArgumentException("At least one fixed slot is required.", nameof(fixedSlots));
-        _paths = fixedSlots.ToDictionary(slot => slot, slot => WindowsSaveSlot.RequireFixedPath(protectedRoot, slot),
+        var paths = fixedSlots.ToDictionary(slot => slot, slot => WindowsSaveSlot.RequireFixedPath(protectedRoot, slot),
             StringComparer.OrdinalIgnoreCase);
+        _resolvePath = slot => paths.TryGetValue(slot, out var path) ? path : null;
         _afterFirstChunk = afterFirstChunk;
     }
+
+    /// <summary>Allows only the supplied prefix followed by an exact N-format GUID and .dsv.</summary>
+    public static LargeSaveVerificationWorker ForGeneratedSlots(string protectedRoot, string prefix) =>
+        new LargeSaveVerificationWorker(protectedRoot, prefix, afterFirstChunk: null);
+
+    internal LargeSaveVerificationWorker(string protectedRoot, string prefix, Action? afterFirstChunk)
+    {
+        if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            throw new PlatformNotSupportedException("Large-save verification requires Windows sharing semantics.");
+        if (string.IsNullOrEmpty(prefix)) throw new ArgumentException("A generated slot prefix is required.", nameof(prefix));
+        const string extension = ".dsv";
+        WindowsSaveSlot.RequireFixedPath(protectedRoot, prefix + Guid.Empty.ToString("N") + extension);
+        _resolvePath = slot =>
+        {
+            if (slot.Length != prefix.Length + 32 + extension.Length
+                || !slot.StartsWith(prefix, StringComparison.Ordinal)
+                || !slot.EndsWith(extension, StringComparison.Ordinal)
+                || !Guid.TryParseExact(slot.Substring(prefix.Length, 32), "N", out _))
+                return null;
+            return WindowsSaveSlot.RequireFixedPath(protectedRoot, slot);
+        };
+        _afterFirstChunk = afterFirstChunk;
+    }
+
+    public static bool IsCanonicalRecoveryFingerprint(string? value) =>
+        value is not null && value.Length == 71 && value.StartsWith("sha256:", StringComparison.Ordinal)
+        && value.Skip(7).All(character => "0123456789abcdef".Contains(character));
 
     /// <summary>
     /// Starts one background verification of the known upstream recovery fingerprint.
@@ -49,16 +77,15 @@ public sealed class LargeSaveVerificationWorker
     public Request? TryStart(string fixedSlot, string protectedIdentity, long expectedTick,
         string expectedFingerprint, CancellationToken cancellation, TimeSpan maximumAge)
     {
-        if (!_paths.TryGetValue(fixedSlot, out var path))
+        var path = _resolvePath(fixedSlot);
+        if (path is null)
             throw new ArgumentException("The selected slot is not configured.", nameof(fixedSlot));
         if (string.IsNullOrWhiteSpace(protectedIdentity) || protectedIdentity.Length > OwnedSavePrefixReader.MaximumIdentityBytes
             || Encoding.UTF8.GetByteCount(protectedIdentity) > OwnedSavePrefixReader.MaximumIdentityBytes)
             throw new ArgumentException("An exact protected identity is required.", nameof(protectedIdentity));
         if (expectedTick < 0)
             throw new ArgumentOutOfRangeException(nameof(expectedTick));
-        if (expectedFingerprint is null || expectedFingerprint.Length != 71
-            || !expectedFingerprint.StartsWith("sha256:", StringComparison.Ordinal)
-            || expectedFingerprint.Skip(7).Any(character => !"0123456789abcdef".Contains(character)))
+        if (!IsCanonicalRecoveryFingerprint(expectedFingerprint))
             throw new ArgumentException("A canonical upstream recovery fingerprint is required.", nameof(expectedFingerprint));
         if (maximumAge < TimeSpan.FromMilliseconds(1) || maximumAge > MaximumAge)
             throw new ArgumentOutOfRangeException(nameof(maximumAge));

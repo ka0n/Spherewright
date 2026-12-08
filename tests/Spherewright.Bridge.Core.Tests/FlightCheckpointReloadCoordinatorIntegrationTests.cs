@@ -14,7 +14,7 @@ namespace Spherewright.Bridge.Core.Tests;
 // prefixes and native/session substitutes. This is NOT Unity, real-game recovery,
 // an actual native dispatch, a normal-save acceptance or a Windows ACL proof.
 [Collection("Owned resume native substitutes")]
-public sealed class FlightCheckpointReloadCoordinatorIntegrationTests
+public sealed partial class FlightCheckpointReloadCoordinatorIntegrationTests
 {
     [Fact]
     public void OriginalActionAndKeyAndPendingAreRegisteredBeforeNativeEntry()
@@ -526,6 +526,56 @@ public sealed class FlightCheckpointReloadCoordinatorIntegrationTests
                 Dispose();
                 throw;
             }
+        }
+
+        internal string CheckpointPath => GameSave.SavePath(Ticket.CheckpointSaveName);
+        internal void CoverCheckpointWithNewerPrimary() => WriteSave(Ticket.OwnedSaveName, Ticket.SavedGameTick + 1);
+
+        internal FlightCheckpointReloadCoordinator NewAsyncCoordinator(Action hashStarted, int planLifetimeSeconds = 60) =>
+            new(true, planLifetimeSeconds, 30, 32, Sessions, Store, NormalActions,
+                root => new LargeSaveVerificationWorker(root, FlightCheckpointStore.GeneratedCheckpointPrefix, hashStarted));
+
+        internal void SetSyntheticCheckpointEvidence(long length, string variant = "")
+        {
+            if (variant == "historical-name")
+            {
+                var oldPath = CheckpointPath;
+                Ticket.CheckpointSaveName = FlightCheckpointStore.GeneratedCheckpointPrefix + "synthetic-historical";
+                File.Move(oldPath, CheckpointPath);
+            }
+
+            using (var file = File.OpenWrite(CheckpointPath))
+            using (var writer = new BinaryWriter(file))
+            {
+                file.SetLength(length);
+                file.Position = 6;
+                writer.Write(length);
+                if (variant == "non-peaceful")
+                {
+                    file.Position = 19;
+                    writer.Write(false);
+                }
+                if (variant == "different-version")
+                {
+                    file.Position = 32;
+                    writer.Write(29145);
+                }
+                file.Position = length - 1;
+                writer.Write((byte)81);
+            }
+
+            using var reader = File.OpenRead(CheckpointPath);
+            var prefix = OwnedSavePrefixReader.Read(reader, Ticket.OwnedSaveName);
+            reader.Position = 0;
+            var sha256 = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(reader));
+            var writeTime = new DateTimeOffset(File.GetLastWriteTimeUtc(CheckpointPath), TimeSpan.Zero);
+            // The synthetic fixture supplies a previously trusted ticket. The production reload cannot mint this proof.
+            Ticket.CheckpointFileFingerprint = variant == "invalid-fingerprint" ? "synthetic-unsupported"
+                : CanonicalStateHash.Combine("verified-owned-last-exit-v1", prefix.FileLength, prefix.GameTick,
+                    prefix.SavedAtUtc, prefix.GameVersion, prefix.Peaceful, prefix.Sandbox, prefix.MatchesExpectedIdentity,
+                    prefix.PrefixEnd, writeTime, sha256);
+            if (variant == "voyager") Ticket.VoyagerJourneyId = Guid.NewGuid().ToString("D");
+            File.WriteAllText(TicketPath, PluginJson.Serialize(Ticket));
         }
 
         internal FlightCheckpointStore ReopenStore() => new("synthetic-bridge", Version, new ManualLogSource(), Handoff);

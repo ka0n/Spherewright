@@ -1,5 +1,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Security.Cryptography;
+using Spherewright.Bridge.Core.Abstractions;
 using Spherewright.Bridge.Core.Safety;
 using Spherewright.Contracts.Actions;
 using Spherewright.Contracts.Errors;
@@ -16,6 +18,9 @@ internal sealed class FlightCheckpointReloadCoordinator
     private readonly GameSessionTracker _sessions;
     private readonly FlightCheckpointStore _tickets;
     private readonly NormalGameActionCoordinator _normalActions;
+    private readonly Func<string, LargeSaveVerificationWorker> _createVerifier;
+    private LargeSaveVerificationWorker? _verifier;
+    private string? _verificationRoot;
     private readonly PreparedPlanStore<ReloadPlanPayload> _plans;
     private readonly IdempotencyCache<FlightCheckpointReloadResult> _idempotency;
     private readonly Dictionary<string, ReloadAction> _actions =
@@ -28,12 +33,15 @@ internal sealed class FlightCheckpointReloadCoordinator
         int idempotencyCapacity,
         GameSessionTracker sessions,
         FlightCheckpointStore tickets,
-        NormalGameActionCoordinator normalActions)
+        NormalGameActionCoordinator normalActions,
+        Func<string, LargeSaveVerificationWorker>? createVerifier = null)
     {
         _writesConfigured = writesConfigured;
         _sessions = sessions;
         _tickets = tickets;
         _normalActions = normalActions;
+        _createVerifier = createVerifier ?? (root =>
+            LargeSaveVerificationWorker.ForGeneratedSlots(root, FlightCheckpointStore.GeneratedCheckpointPrefix));
         _plans = new PreparedPlanStore<ReloadPlanPayload>(TimeSpan.FromSeconds(planLifetimeSeconds), 4);
         _idempotency = new IdempotencyCache<FlightCheckpointReloadResult>(
             idempotencyCapacity,
@@ -50,8 +58,206 @@ internal sealed class FlightCheckpointReloadCoordinator
             TryGetActionResultOnMainThread(action.ActionId, out _);
     }
 
+    public Task<GameCallResult<PreparedFlightCheckpointReloadPlan>> PrepareAsync(
+        BoundedMainThreadDispatcher dispatcher, PrepareFlightCheckpointReloadRequest request, TimeSpan timeout,
+        CancellationToken cancellation) =>
+        VerifyAndDispatchAsync<PreparedFlightCheckpointReloadPlan>(dispatcher, timeout, cancellation, () =>
+        {
+            var verification = request.ReturnOnlyTask is null ? CaptureVerification(request.ReloadToken) : null;
+            return (verification, verification is null ? PrepareOnMainThread(request) : null);
+        }, proof => PrepareOnMainThread(request, proof));
+
+    public Task<GameCallResult<FlightCheckpointReloadResult>> CommitAsync(
+        BoundedMainThreadDispatcher dispatcher, CommitFlightCheckpointReloadRequest request, TimeSpan timeout,
+        CancellationToken cancellation) =>
+        VerifyAndDispatchAsync<FlightCheckpointReloadResult>(dispatcher, timeout, cancellation, () =>
+        {
+            // Replay, conflicts, and write/capacity refusals use the original path without touching the file.
+            if (!_writesConfigured || !Guid.TryParse(request.IdempotencyKey, out _)
+                || _idempotency.TryGet(IdempotencyScope, request.IdempotencyKey, CommitFingerprint(request), out _, out var conflict)
+                || conflict || !_idempotency.HasCapacity(IdempotencyScope))
+                return (null, CommitOnMainThread(request));
+
+            if (!_plans.TryGet(request.PlanToken, out var plan, out var expired) || plan is null)
+                return (null, PlanUnavailable(expired));
+
+            var verification = plan.Payload.ReturnOnlyTask is null
+                ? CaptureVerification(plan.Payload.Ticket.ReloadToken) : null;
+            return (verification, verification is null ? CommitOnMainThread(request) : null);
+        }, proof => CommitOnMainThread(request, proof));
+
+    private async Task<GameCallResult<T>> VerifyAndDispatchAsync<T>(
+        BoundedMainThreadDispatcher dispatcher, TimeSpan timeout, CancellationToken cancellation,
+        Func<(CheckpointVerification? Verification, GameCallResult<T>? Immediate)> capture,
+        Func<CheckpointVerification, GameCallResult<T>> finish)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        deadline.CancelAfter(timeout);
+        var token = deadline.Token;
+        try
+        {
+            if (!dispatcher.TryEnqueue(() =>
+            {
+                token.ThrowIfCancellationRequested();
+                return capture();
+            }, out var selected))
+                return QueueFull();
+
+            await AwaitPhase(selected, token).ConfigureAwait(false);
+            var (verification, immediate) = await selected.ConfigureAwait(false);
+            if (verification is null) return immediate!;
+
+            var age = timeout < LargeSaveVerificationWorker.MaximumAge ? timeout : LargeSaveVerificationWorker.MaximumAge;
+            LargeSaveVerificationWorker.Request? started;
+            try
+            {
+                started = verification.Worker.TryStart(verification.Slot, verification.Identity,
+                    verification.Tick, verification.Fingerprint, token, age);
+            }
+            catch (Exception exception) when (IsVerificationFailure(exception))
+            {
+                return GameCallResult<T>.Failed(CheckpointEvidenceUnavailable());
+            }
+            using var request = started;
+            if (request is null)
+                return GameCallResult<T>.Failed(BridgeError.Create(BridgeErrorCodes.ServerBusy,
+                    "The checkpoint verifier is busy.", true, "Wait for the current verification or lease to finish."));
+
+            verification.Request = request;
+            try
+            {
+                await AwaitPhase(request.Completion, token).ConfigureAwait(false);
+            }
+            catch (Exception exception) when (IsVerificationFailure(exception))
+            {
+                return GameCallResult<T>.Failed(CheckpointEvidenceUnavailable());
+            }
+            if (!dispatcher.TryEnqueue(() =>
+            {
+                token.ThrowIfCancellationRequested();
+                return finish(verification);
+            }, out var completed))
+                return QueueFull();
+
+            await AwaitPhase(completed, token).ConfigureAwait(false);
+            return await completed.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
+        {
+            return GameCallResult<T>.Failed(BridgeError.Create(BridgeErrorCodes.RequestTimeout,
+                "The checkpoint request expired.", true,
+                "For a commit, reconcile only the original plan and idempotency key before any new request."));
+        }
+
+        GameCallResult<T> QueueFull() => GameCallResult<T>.Failed(BridgeError.Create(BridgeErrorCodes.QueueFull,
+            "The Unity main-thread request queue is full.", true, "Wait for DSP to process pending requests."));
+    }
+
+    private static bool IsVerificationFailure(Exception exception) =>
+        exception is IOException || exception is InvalidDataException || exception is UnauthorizedAccessException
+        || exception is ArgumentException || exception is NotSupportedException
+        || exception is System.Security.SecurityException || exception is CryptographicException;
+
+    private static async Task AwaitPhase(Task task, CancellationToken cancellation)
+    {
+        var cancelled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var registration = cancellation.Register(() => cancelled.TrySetResult(true));
+        if (await Task.WhenAny(task, cancelled.Task).ConfigureAwait(false) != task)
+        {
+            // Observe a late filesystem or dispatcher failure. Cancellation cannot interrupt synchronous I/O.
+            _ = task.ContinueWith(faulted => { _ = faulted.Exception; }, CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            cancellation.ThrowIfCancellationRequested();
+        }
+        await task.ConfigureAwait(false);
+    }
+
+    private CheckpointVerification? CaptureVerification(string reloadToken)
+    {
+        if (!_tickets.TryGetActiveTicket(reloadToken, out var ticket, out _) || ticket is null
+            || ticket.VoyagerJourneyId is not null || !Guid.TryParseExact(ticket.CheckpointId, "N", out _)
+            || ticket.CheckpointSaveName != FlightCheckpointStore.GeneratedCheckpointPrefix + ticket.CheckpointId
+            || !LargeSaveVerificationWorker.IsCanonicalRecoveryFingerprint(ticket.CheckpointFileFingerprint))
+            return null;
+
+        var path = Path.GetFullPath(GameSave.SavePath(ticket.CheckpointSaveName));
+        var slot = Path.GetFileName(path);
+        if (slot != ticket.CheckpointSaveName + ".dsv") return null;
+        var root = Path.GetDirectoryName(path)!;
+        if (_verifier is null)
+        {
+            try { _verifier = _createVerifier(root); }
+            catch (Exception exception) when (exception is ArgumentException || exception is NotSupportedException)
+            {
+                return null; // Keep the existing bounded reader on unsupported roots and platforms.
+            }
+            _verificationRoot = root;
+        }
+        if (!string.Equals(root, _verificationRoot, StringComparison.OrdinalIgnoreCase)) return null;
+
+        return new CheckpointVerification(_verifier, slot, ticket, VerificationBinding(ticket, path, _sessions.CaptureOnMainThread()));
+    }
+
+    private string VerificationBinding(FlightCheckpointTicket ticket, string path, SessionState session)
+    {
+        return CanonicalStateHash.Combine("checkpoint-verification", PluginJson.Serialize(ticket), path,
+            _sessions.CheckpointVerificationGeneration, session.GameLoaded, session.SessionId, session.Revision, session.OwnedBySpherewright, session.SaveName,
+            session.GameVersion, session.LocalPlanetId, session.PeacefulMode, session.WriteHealth, session.WriteQuarantineActionId);
+    }
+
+    private OwnedSaveRecoveryLease? TakeVerifiedLease(FlightCheckpointTicket ticket, CheckpointVerification proof)
+    {
+        // Capture can process a pending save. Compare primary coverage after this last session capture,
+        // as the synchronous final open does.
+        var session = _sessions.CaptureOnMainThread();
+        if (!_tickets.TryGetActiveTicket(ticket.ReloadToken, out var current, out _) || current is null
+            || proof.Binding != VerificationBinding(current, Path.GetFullPath(GameSave.SavePath(current.CheckpointSaveName)), session))
+            return null;
+        var lease = proof.Request!.Take(_ => true);
+        if (lease is null || _tickets.MatchesCheckpointLease(current, lease)) return lease;
+        lease.Dispose();
+        return null;
+    }
+
+    private static string CommitFingerprint(CommitFlightCheckpointReloadRequest request) =>
+        "commit-reload-flight-checkpoint|" + request.PlanToken + "|" + request.UserConfirmedInConversation;
+
+    private static GameCallResult<FlightCheckpointReloadResult> PlanUnavailable(bool expired) =>
+        GameCallResult<FlightCheckpointReloadResult>.Failed(BridgeError.Create(
+            expired ? BridgeErrorCodes.PlanExpired : BridgeErrorCodes.PlanNotFound,
+            expired ? "The flight-checkpoint reload plan expired." : "The flight-checkpoint reload plan was not found or was already consumed.",
+            true, "Prepare the same exact checkpoint again and commit it once."));
+
+    private static BridgeError CheckpointEvidenceUnavailable() => BridgeError.Create(BridgeErrorCodes.StaleState,
+        "The exact pre-flight save or its current verification context could not be verified.", true,
+        "Inspect the exact checkpoint and prepare it again once its protected evidence is available.");
+
+    private sealed class CheckpointVerification
+    {
+        public CheckpointVerification(LargeSaveVerificationWorker worker, string slot, FlightCheckpointTicket ticket, string binding)
+        {
+            Worker = worker;
+            Slot = slot;
+            Identity = ticket.OwnedSaveName;
+            Tick = ticket.SavedGameTick;
+            Fingerprint = ticket.CheckpointFileFingerprint;
+            Binding = binding;
+        }
+
+        public LargeSaveVerificationWorker Worker { get; }
+        public string Slot { get; }
+        public string Identity { get; }
+        public long Tick { get; }
+        public string Fingerprint { get; }
+        public string Binding { get; }
+        public LargeSaveVerificationWorker.Request? Request { get; set; }
+    }
+
     public GameCallResult<PreparedFlightCheckpointReloadPlan> PrepareOnMainThread(
-        PrepareFlightCheckpointReloadRequest request)
+        PrepareFlightCheckpointReloadRequest request) => PrepareOnMainThread(request, null);
+
+    private GameCallResult<PreparedFlightCheckpointReloadPlan> PrepareOnMainThread(
+        PrepareFlightCheckpointReloadRequest request, CheckpointVerification? proof)
     {
         if (!_tickets.TryGetActiveTicket(request.ReloadToken, out var ticket, out var ticketRejection)
             || ticket is null)
@@ -63,7 +269,7 @@ internal sealed class FlightCheckpointReloadCoordinator
                 "Use only the reusable reload token exposed for the exact pre-flight checkpoint."));
         }
 
-        if (!TryValidateReloadContext(ticket, out var rejection))
+        if (!TryValidateReloadContext(ticket, out var rejection, verifyFile: proof is null))
         {
             return GameCallResult<PreparedFlightCheckpointReloadPlan>.Failed(BridgeError.Create(
                 BridgeErrorCodes.StaleState,
@@ -76,7 +282,11 @@ internal sealed class FlightCheckpointReloadCoordinator
         if (returnOnlyFailure is not null)
             return GameCallResult<PreparedFlightCheckpointReloadPlan>.Failed(ReturnOnlyError(returnOnlyFailure));
 
-        var payload = new ReloadPlanPayload(ticket, request.ReturnOnlyTask, originalJourneyJson);
+        using var verified = proof is null ? null : TakeVerifiedLease(ticket, proof);
+        if (proof is not null && verified is null)
+            return GameCallResult<PreparedFlightCheckpointReloadPlan>.Failed(CheckpointEvidenceUnavailable());
+
+        var payload = new ReloadPlanPayload(ticket, request.ReturnOnlyTask, originalJourneyJson, proof?.Binding);
         PreparedPlan<ReloadPlanPayload> plan;
         try
         {
@@ -119,7 +329,10 @@ internal sealed class FlightCheckpointReloadCoordinator
     }
 
     public GameCallResult<FlightCheckpointReloadResult> CommitOnMainThread(
-        CommitFlightCheckpointReloadRequest request)
+        CommitFlightCheckpointReloadRequest request) => CommitOnMainThread(request, null);
+
+    private GameCallResult<FlightCheckpointReloadResult> CommitOnMainThread(
+        CommitFlightCheckpointReloadRequest request, CheckpointVerification? proof)
     {
         if (!Guid.TryParse(request.IdempotencyKey, out _))
         {
@@ -130,7 +343,7 @@ internal sealed class FlightCheckpointReloadCoordinator
                 "Generate one UUID and reuse it only for retries of this exact checkpoint reload commit."));
         }
 
-        var fingerprint = "commit-reload-flight-checkpoint|" + request.PlanToken + "|" + request.UserConfirmedInConversation;
+        var fingerprint = CommitFingerprint(request);
         if (_idempotency.TryGet(
             IdempotencyScope,
             request.IdempotencyKey,
@@ -170,14 +383,12 @@ internal sealed class FlightCheckpointReloadCoordinator
 
         if (!_plans.TryTake(request.PlanToken, out var plan, out var expired) || plan is null)
         {
-            return GameCallResult<FlightCheckpointReloadResult>.Failed(BridgeError.Create(
-                expired ? BridgeErrorCodes.PlanExpired : BridgeErrorCodes.PlanNotFound,
-                expired ? "The flight-checkpoint reload plan expired." : "The flight-checkpoint reload plan was not found or was already consumed.",
-                true,
-                "Prepare the same exact checkpoint again and commit it once."));
+            return PlanUnavailable(expired);
         }
 
         var payload = plan.Payload;
+        if (payload.VerificationBinding is not null && payload.VerificationBinding != proof?.Binding)
+            return GameCallResult<FlightCheckpointReloadResult>.Failed(CheckpointEvidenceUnavailable());
         if (payload.ReturnOnlyTask is not null && !request.UserConfirmedInConversation)
             return GameCallResult<FlightCheckpointReloadResult>.Failed(BridgeError.Create(BridgeErrorCodes.InvalidRequest,
                 "The new finite return-only task and loss of all unsaved progress require explicit owner confirmation.",
@@ -188,7 +399,7 @@ internal sealed class FlightCheckpointReloadCoordinator
             || !string.Equals(new ReloadPlanPayload(current, payload.ReturnOnlyTask,
                 payload.ReturnOnlyTask is null ? "" : PluginJson.Serialize(_tickets.VoyagerJourney)).Fingerprint,
                 payload.Fingerprint, StringComparison.Ordinal)
-            || !TryValidateReloadContext(current, out rejection))
+            || !TryValidateReloadContext(current, out rejection, verifyFile: proof is null))
         {
             return GameCallResult<FlightCheckpointReloadResult>.Failed(BridgeError.Create(
                 BridgeErrorCodes.StaleState,
@@ -213,7 +424,9 @@ internal sealed class FlightCheckpointReloadCoordinator
         OwnedSaveRecoveryLease? checkpointLease = null;
         try
         {
-            checkpointLease = _tickets.OpenVerifiedCheckpointLease(current);
+            checkpointLease = proof is null ? _tickets.OpenVerifiedCheckpointLease(current) : TakeVerifiedLease(current, proof);
+            if (checkpointLease is null)
+                return GameCallResult<FlightCheckpointReloadResult>.Failed(CheckpointEvidenceUnavailable());
             _normalActions.NotifyFlightCheckpointReloadStartingOnMainThread(current);
             _sessions.ExpectNextSessionToBeLoadedFromFlightCheckpoint(current, checkpointLease);
             checkpointLease = null; // The session owns the read-only lease through native adoption.
@@ -221,7 +434,6 @@ internal sealed class FlightCheckpointReloadCoordinator
         catch (Exception exception)
         {
             checkpointLease?.Dispose();
-            _sessions.CancelExpectedFlightCheckpointSession();
             return GameCallResult<FlightCheckpointReloadResult>.Failed(BridgeError.Create(
                 BridgeErrorCodes.ActionFailed,
                 $"The exact checkpoint could not be armed before native dispatch ({exception.GetType().Name}); no native load was called.",
@@ -496,9 +708,9 @@ internal sealed class FlightCheckpointReloadCoordinator
         return error;
     }
 
-    private bool TryValidateReloadContext(FlightCheckpointTicket ticket, out string rejection)
+    private bool TryValidateReloadContext(FlightCheckpointTicket ticket, out string rejection, bool verifyFile)
     {
-        if (!_tickets.TryValidateCheckpointFile(ticket, out rejection))
+        if (verifyFile && !_tickets.TryValidateCheckpointFile(ticket, out rejection))
         {
             return false;
         }
@@ -583,12 +795,13 @@ internal sealed class FlightCheckpointReloadCoordinator
     private sealed class ReloadPlanPayload
     {
         public ReloadPlanPayload(FlightCheckpointTicket ticket, VoyagerReturnOnlyRecoveryRequest? returnOnlyTask = null,
-            string originalJourneyJson = "")
+            string originalJourneyJson = "", string? verificationBinding = null)
         {
             Ticket = ticket;
             ReturnOnlyTask = returnOnlyTask is null ? null
                 : PluginJson.Deserialize<VoyagerReturnOnlyRecoveryRequest>(PluginJson.Serialize(returnOnlyTask));
             OriginalJourneyJson = originalJourneyJson;
+            VerificationBinding = verificationBinding;
             Fingerprint = CanonicalStateHash.Combine(
                 "reload-flight-checkpoint",
                 ticket.CheckpointId,
@@ -620,6 +833,7 @@ internal sealed class FlightCheckpointReloadCoordinator
         public string Fingerprint { get; }
         public VoyagerReturnOnlyRecoveryRequest? ReturnOnlyTask { get; }
         public string OriginalJourneyJson { get; }
+        public string? VerificationBinding { get; }
     }
 
     private sealed class ReloadAction

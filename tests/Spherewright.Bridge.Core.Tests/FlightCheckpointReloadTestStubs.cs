@@ -14,6 +14,7 @@ internal static partial class DSPGame
 
 internal sealed partial class GameSessionTracker
 {
+    internal long CheckpointVerificationGeneration { get; set; }
     internal string? FlightCheckpointAdoptionError { get; set; }
     internal FlightCheckpointTicket? ExpectedFlightCheckpoint { get; private set; }
     internal int FlightExpectationCalls { get; private set; }

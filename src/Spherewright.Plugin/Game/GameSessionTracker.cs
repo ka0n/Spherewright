@@ -22,6 +22,7 @@ internal sealed partial class GameSessionTracker : IDisposable
     private string? _sessionId;
     private int _lastPlanetId;
     private long _revision;
+    private long _checkpointVerificationGeneration;
     private long _ownedSessionStartTick;
     private long? _lastOwnedSaveGameTick;
     private string _ownedSaveState = OwnedSaveStates.None;
@@ -73,6 +74,7 @@ internal sealed partial class GameSessionTracker : IDisposable
     public bool CurrentOwnedSessionStartedAsNewGame { get; private set; }
 
     public long Revision => _revision;
+    internal long CheckpointVerificationGeneration => _checkpointVerificationGeneration;
 
     // Original consumed planned-restart watermark, not the later automatic resave.
     // Null for new/imported/manual worlds, legacy tickets and checkpoint/quarantine reloads.
@@ -194,6 +196,7 @@ internal sealed partial class GameSessionTracker : IDisposable
                     _resumeAdoptionError = "The recovery world exited before protected adoption completed.";
                     CancelExpectedResumedSession();
                 }
+                _checkpointVerificationGeneration++;
                 _observedData = null;
                 _ownedData = null;
                 _ownedSaveName = null;
@@ -226,6 +229,7 @@ internal sealed partial class GameSessionTracker : IDisposable
                 CancelExpectedResumedSession();
                 _resumeAdoptionError = rejection;
             }
+            _checkpointVerificationGeneration++;
             _observedData = currentData;
             _sessionId = Guid.NewGuid().ToString("D");
             ConfirmedPlannedResumeMinimumGameTick = null;

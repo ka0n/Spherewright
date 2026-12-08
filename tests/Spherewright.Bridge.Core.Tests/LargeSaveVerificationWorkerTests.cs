@@ -546,6 +546,30 @@ public sealed partial class LargeSaveVerificationWorkerTests : IDisposable
         Assert.Null(TryStart(worker, expected));
     }
 
+    [WindowsFact]
+    public async Task GeneratedSlotsRejectOtherNamesAndShareTheSameWorkerBudget()
+    {
+        const string prefix = "Generated_";
+        var firstSlot = prefix + Guid.NewGuid().ToString("N") + ".dsv";
+        var secondSlot = prefix + Guid.NewGuid().ToString("N") + ".dsv";
+        var firstEvidence = WriteFixture(slot: firstSlot);
+        var secondEvidence = WriteFixture(slot: secondSlot);
+        var worker = LargeSaveVerificationWorker.ForGeneratedSlots(Root, prefix);
+        foreach (var invalid in new[] { firstSlot + ":stream", @"..\" + firstSlot, Slot, prefix + "historical.dsv" })
+            Assert.Throws<ArgumentException>(() => TryStart(worker, firstEvidence, slot: invalid));
+
+        using var first = Start(worker, firstEvidence, slot: firstSlot);
+        await first.Completion.WaitAsync(TestTimeout);
+        using var lease = Take(first);
+        using var second = Start(worker, secondEvidence, slot: secondSlot);
+        await second.Completion.WaitAsync(TestTimeout);
+        Assert.Null(TryStart(worker, firstEvidence, slot: firstSlot));
+        lease.Dispose();
+        await first.Released.WaitAsync(TestTimeout);
+        using var admitted = Start(worker, firstEvidence, slot: firstSlot);
+        await admitted.Completion.WaitAsync(TestTimeout);
+    }
+
     private static TaskCompletionSource NewSignal() => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private static async Task Race(Action first, Action second)
