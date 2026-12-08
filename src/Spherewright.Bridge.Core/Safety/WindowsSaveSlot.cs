@@ -56,6 +56,12 @@ internal sealed class WindowsSaveSlot : IDisposable
 
     internal FileStream OpenRead(string fixedPath, Action checkBudget, out DateTimeOffset writtenAt)
     {
+        HoldAncestors(fixedPath, checkBudget);
+        return OpenHeldFile(fixedPath, checkBudget, out writtenAt);
+    }
+
+    internal void HoldAncestors(string fixedPath, Action checkBudget)
+    {
         var drive = fixedPath.Substring(0, 3);
         checkBudget();
         if (new DriveInfo(drive).DriveType != DriveType.Fixed)
@@ -70,7 +76,10 @@ internal sealed class WindowsSaveSlot : IDisposable
             directory = Path.Combine(directory, component);
             _directories.Add(OpenChecked(directory, isDirectory: true, out _));
         }
+    }
 
+    internal FileStream OpenHeldFile(string fixedPath, Action checkBudget, out DateTimeOffset writtenAt)
+    {
         checkBudget();
         var handle = OpenChecked(fixedPath, isDirectory: false, out var information);
         try

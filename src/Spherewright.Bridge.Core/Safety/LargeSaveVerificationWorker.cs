@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Text;
 
 [assembly: InternalsVisibleTo("Spherewright.Bridge.Core.Tests")]
+[assembly: InternalsVisibleTo("Spherewright.Plugin")]
 
 namespace Spherewright.Bridge.Core.Safety;
 
@@ -77,53 +78,103 @@ public sealed class LargeSaveVerificationWorker
     public Request? TryStart(string fixedSlot, string protectedIdentity, long expectedTick,
         string expectedFingerprint, CancellationToken cancellation, TimeSpan maximumAge)
     {
-        var path = _resolvePath(fixedSlot);
-        if (path is null)
-            throw new ArgumentException("The selected slot is not configured.", nameof(fixedSlot));
+        if (!IsCanonicalRecoveryFingerprint(expectedFingerprint))
+            throw new ArgumentException("A canonical upstream recovery fingerprint is required.", nameof(expectedFingerprint));
+        return Start(ResolveSlot(fixedSlot), protectedIdentity, expectedTick, expectedFingerprint,
+            completedSave: null, cancellation, maximumAge);
+    }
+
+    // Only the controlled native creation path can supply a successful save receipt.
+    // Pin that exact file on the caller before yielding to background prefix and hash work.
+    internal Request? TryStartCheckpointFirstEvidence(CompletedCheckpointSave completedSave,
+        CancellationToken cancellation, TimeSpan maximumAge)
+    {
+        var path = ResolveSlot(Path.GetFileName(completedSave.Destination));
+        if (!string.Equals(path, completedSave.Destination, StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("The completed save does not match the configured checkpoint destination.", nameof(completedSave));
+        return Start(path, completedSave.Identity, completedSave.Tick, expectedFingerprint: null,
+            completedSave, cancellation, maximumAge);
+    }
+
+    private string ResolveSlot(string fixedSlot) => _resolvePath(fixedSlot)
+        ?? throw new ArgumentException("The selected slot is not configured.", nameof(fixedSlot));
+
+    private Request? Start(string path, string protectedIdentity, long expectedTick, string? expectedFingerprint,
+        CompletedCheckpointSave? completedSave, CancellationToken cancellation, TimeSpan maximumAge)
+    {
         if (string.IsNullOrWhiteSpace(protectedIdentity) || protectedIdentity.Length > OwnedSavePrefixReader.MaximumIdentityBytes
             || Encoding.UTF8.GetByteCount(protectedIdentity) > OwnedSavePrefixReader.MaximumIdentityBytes)
             throw new ArgumentException("An exact protected identity is required.", nameof(protectedIdentity));
         if (expectedTick < 0)
             throw new ArgumentOutOfRangeException(nameof(expectedTick));
-        if (!IsCanonicalRecoveryFingerprint(expectedFingerprint))
-            throw new ArgumentException("A canonical upstream recovery fingerprint is required.", nameof(expectedFingerprint));
         if (maximumAge < TimeSpan.FromMilliseconds(1) || maximumAge > MaximumAge)
             throw new ArgumentOutOfRangeException(nameof(maximumAge));
 
         cancellation.ThrowIfCancellationRequested();
+        Request request;
         lock (_gate)
         {
             if (_running || _outstanding >= MaximumOutstanding) return null;
-            var request = new Request(cancellation, maximumAge);
+            request = new Request(cancellation, maximumAge);
             _running = true;
             _outstanding++;
-            request.Completion = Task.Run(() => Verify(path, protectedIdentity, expectedTick, expectedFingerprint, request));
+        }
+
+        WindowsSaveSlot? slot = null;
+        FileStream? file = null;
+        long reservation = 0;
+        var writtenAt = default(DateTimeOffset);
+        try
+        {
+            if (completedSave is not null)
+            {
+                slot = completedSave.TakeProtection();
+                file = slot.OpenHeldFile(path, request.CheckBudget, out writtenAt);
+                reservation = Reserve(file.Length);
+            }
+
+            var version = completedSave?.Version;
+            request.Completion = Task.Run(() => Verify(path, protectedIdentity, expectedTick, expectedFingerprint,
+                version, request, slot ?? new WindowsSaveSlot(), file, reservation, writtenAt));
             return request;
+        }
+        catch
+        {
+            try { CloseAndRelease(request, slot, file, reservation); }
+            finally
+            {
+                lock (_gate) _running = false;
+                request.Dispose();
+            }
+            throw;
         }
     }
 
-    private void Verify(string path, string protectedIdentity, long expectedTick, string expectedFingerprint, Request request)
+    private void Verify(string path, string protectedIdentity, long expectedTick, string? expectedFingerprint,
+        string? firstEvidenceVersion, Request request, WindowsSaveSlot slot, FileStream? file, long reservation,
+        DateTimeOffset writtenAt)
     {
-        var slot = new WindowsSaveSlot();
-        FileStream? file = null;
-        long reservation = 0;
         var transferred = false;
         try
         {
-            file = slot.OpenRead(path, request.CheckBudget, out var writtenAt);
-            reservation = Reserve(file.Length);
+            if (file is null)
+            {
+                file = slot.OpenRead(path, request.CheckBudget, out writtenAt);
+                reservation = Reserve(file.Length);
+            }
             request.CheckBudget();
 
             var prefix = OwnedSavePrefixReader.Read(file, protectedIdentity);
-            if (prefix.FileLength != reservation || !prefix.MatchesExpectedIdentity || prefix.GameTick != expectedTick)
-                throw new InvalidDataException("The held save did not match the reserved size, protected identity and exact tick.");
+            if (prefix.FileLength != reservation || !prefix.MatchesExpectedIdentity || prefix.GameTick != expectedTick
+                || (firstEvidenceVersion is not null && (!prefix.Peaceful || prefix.GameVersion != firstEvidenceVersion)))
+                throw new InvalidDataException("The held save did not match its required prefix evidence.");
 
             var contentHash = HashFile(file, reservation, request);
             WindowsSaveSlot.RequireUnchanged(file, writtenAt);
             var lease = new OwnedSaveRecoveryLease(file, prefix, writtenAt, contentHash, protectedIdentity,
                 () => CloseAndRelease(request, slot, file: null, reservation));
             transferred = true;
-            if (!string.Equals(lease.Fingerprint, expectedFingerprint, StringComparison.Ordinal))
+            if (expectedFingerprint is not null && !string.Equals(lease.Fingerprint, expectedFingerprint, StringComparison.Ordinal))
             {
                 lease.Dispose();
                 throw new InvalidDataException("The held save did not match the expected recovery fingerprint.");
@@ -183,7 +234,7 @@ public sealed class LargeSaveVerificationWorker
         }
     }
 
-    private void CloseAndRelease(Request request, WindowsSaveSlot slot, IDisposable? file, long reserved)
+    private void CloseAndRelease(Request request, WindowsSaveSlot? slot, IDisposable? file, long reserved)
     {
         try
         {
