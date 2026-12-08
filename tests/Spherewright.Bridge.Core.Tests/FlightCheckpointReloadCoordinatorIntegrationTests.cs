@@ -531,6 +531,21 @@ public sealed partial class FlightCheckpointReloadCoordinatorIntegrationTests
         internal string CheckpointPath => GameSave.SavePath(Ticket.CheckpointSaveName);
         internal void CoverCheckpointWithNewerPrimary() => WriteSave(Ticket.OwnedSaveName, Ticket.SavedGameTick + 1);
 
+        internal string CopyToChangedSaveRoot()
+        {
+            var current = GameSave.Root;
+            var changed = Path.Combine(_root, "changed-root");
+            Directory.CreateDirectory(changed);
+            foreach (var name in new[] { Ticket.OwnedSaveName, Ticket.CheckpointSaveName })
+            {
+                var oldPath = Path.Combine(current, name + ".dsv");
+                var newPath = Path.Combine(changed, name + ".dsv");
+                File.Copy(oldPath, newPath);
+                File.SetLastWriteTimeUtc(newPath, File.GetLastWriteTimeUtc(oldPath));
+            }
+            return changed;
+        }
+
         internal FlightCheckpointReloadCoordinator NewAsyncCoordinator(Action hashStarted, int planLifetimeSeconds = 60) =>
             new(true, planLifetimeSeconds, 30, 32, Sessions, Store, NormalActions,
                 root => new LargeSaveVerificationWorker(root, FlightCheckpointStore.GeneratedCheckpointPrefix, hashStarted));

@@ -64,7 +64,9 @@ internal sealed class FlightCheckpointReloadCoordinator
         VerifyAndDispatchAsync<PreparedFlightCheckpointReloadPlan>(dispatcher, timeout, cancellation, () =>
         {
             var verification = request.ReturnOnlyTask is null ? CaptureVerification(request.ReloadToken) : null;
-            return (verification, verification is null ? PrepareOnMainThread(request) : null);
+            return verification is null ? (null, PrepareOnMainThread(request))
+                : (verification.Value, verification.Error is { } error
+                    ? GameCallResult<PreparedFlightCheckpointReloadPlan>.Failed(error) : null);
         }, proof => PrepareOnMainThread(request, proof));
 
     public Task<GameCallResult<FlightCheckpointReloadResult>> CommitAsync(
@@ -83,7 +85,9 @@ internal sealed class FlightCheckpointReloadCoordinator
 
             var verification = plan.Payload.ReturnOnlyTask is null
                 ? CaptureVerification(plan.Payload.Ticket.ReloadToken) : null;
-            return (verification, verification is null ? CommitOnMainThread(request) : null);
+            return verification is null ? (null, CommitOnMainThread(request))
+                : (verification.Value, verification.Error is { } error
+                    ? GameCallResult<FlightCheckpointReloadResult>.Failed(error) : null);
         }, proof => CommitOnMainThread(request, proof));
 
     private async Task<GameCallResult<T>> VerifyAndDispatchAsync<T>(
@@ -172,7 +176,7 @@ internal sealed class FlightCheckpointReloadCoordinator
         await task.ConfigureAwait(false);
     }
 
-    private CheckpointVerification? CaptureVerification(string reloadToken)
+    private GameCallResult<CheckpointVerification>? CaptureVerification(string reloadToken)
     {
         if (!_tickets.TryGetActiveTicket(reloadToken, out var ticket, out _) || ticket is null
             || ticket.VoyagerJourneyId is not null || !Guid.TryParseExact(ticket.CheckpointId, "N", out _)
@@ -193,9 +197,13 @@ internal sealed class FlightCheckpointReloadCoordinator
             }
             _verificationRoot = root;
         }
-        if (!string.Equals(root, _verificationRoot, StringComparison.OrdinalIgnoreCase)) return null;
+        if (!string.Equals(root, _verificationRoot, StringComparison.OrdinalIgnoreCase))
+            return GameCallResult<CheckpointVerification>.Failed(BridgeError.Create(BridgeErrorCodes.StaleState,
+                "The checkpoint save root changed after verifier initialization.", false,
+                "Reconcile any outstanding requests and reinitialize the checkpoint coordinator before using the changed root."));
 
-        return new CheckpointVerification(_verifier, slot, ticket, VerificationBinding(ticket, path, _sessions.CaptureOnMainThread()));
+        return GameCallResult<CheckpointVerification>.Succeeded(
+            new CheckpointVerification(_verifier, slot, ticket, VerificationBinding(ticket, path, _sessions.CaptureOnMainThread())));
     }
 
     private string VerificationBinding(FlightCheckpointTicket ticket, string path, SessionState session)

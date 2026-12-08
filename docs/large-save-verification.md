@@ -10,7 +10,7 @@ Ordinary non-Voyager v2 checkpoint reload uses the worker in both named-pipe pre
 
 Each request captures the protected ticket, save slot, and observed world generation on the Unity dispatcher. Full-file hashing runs in the background. The dispatcher repeats ticket, primary-coverage, session, and existing reload-context checks before accepting the proof. A prepared plan binds the verified context. Prepare releases its lease after validation. Commit performs fresh verification and transfers that same concrete lease to the existing session tracker through native-load adoption. Peaceful and version checks, one-time plan consumption, idempotency, durable reload-pending and reconciliation retain their existing roles. The bridge request deadline also bounds the asynchronous route.
 
-Pre-flight checkpoint creation and reuse before flight, general owned recovery, Voyager and return-only reloads, companion-file proofs, renamed LastExit, and supported legacy paths keep their synchronous readers and existing evidence requirements. Where those paths use `OwnedSaveRecoveryLease.Open`, its 64 MiB ceiling and roughly two-second synchronous budget still apply. An unsuccessful eligible verification does not reopen the file through the synchronous reader.
+Pre-flight checkpoint creation and reuse before flight, general owned recovery, Voyager and return-only reloads, companion-file proofs, renamed LastExit, and supported legacy paths keep their synchronous readers and existing evidence requirements. Where those paths use `OwnedSaveRecoveryLease.Open`, its 64 MiB ceiling and roughly two-second synchronous budget still apply. An unsuccessful eligible verification does not reopen the file through the synchronous reader. A change to the initialized save root rejects eligible requests until outstanding work is reconciled and the coordinator is reinitialized.
 
 ## Worker lifetime and budgets
 
@@ -18,7 +18,7 @@ Pre-flight checkpoint creation and reuse before flight, general owned recovery, 
 - Experimental limits of 1 GiB per file, 1.5 GiB of reserved bytes across the worker, a 1 MiB hash buffer, and a maximum 30-second acceptance age. Active and held bytes count until handle cleanup.
 - `Completion` ends background verification. `Take` claims the result once, runs the consumer's synchronous check, and rechecks age and cancellation before transfer. The transferred lease owns the exact file, ancestor handles, and reservation as a unit.
 - `Released` signals completed cleanup and return of the request and its byte reservation. Request disposal can return while the worker or a consumer still owns cleanup. After handoff, the tracker owns the lease through its existing adoption lifetime.
-- Cancellation and elapsed checks are cooperative between synchronous filesystem operations. Blocked operating-system I/O can extend the time to cleanup. A timed-out or disconnected client with a potentially dispatched commit must reconcile the original plan and idempotency key.
+- Cancellation and elapsed checks are cooperative between synchronous filesystem operations. Blocked operating-system I/O can extend the time to cleanup. A physical pipe disconnect can drop the response while the original request continues. Explicit cancellation prevents lease acceptance only if it arrives before transfer. A timeout does not prove that native dispatch was skipped. Reconcile a potentially dispatched commit with the original plan and idempotency key.
 
 ## Offline and native qualification
 
