@@ -426,11 +426,11 @@ public sealed partial class LargeSaveVerificationWorkerTests : IDisposable
     private static LargeSaveVerificationWorker.VerifiedCandidate Take(LargeSaveVerificationWorker.Request request) =>
         Assert.IsType<LargeSaveVerificationWorker.VerifiedCandidate>(request.Take(_ => true));
 
-    private Fingerprints WriteFixture(long length = 4096, string slot = Slot)
+    private Fingerprints WriteFixture(long length = 4096, string slot = Slot, string identity = Identity)
     {
         Directory.CreateDirectory(Root);
         var path = Path.Combine(Root, slot);
-        using var header = OwnedSavePrefixReaderTests.Fixture();
+        using var header = OwnedSavePrefixReaderTests.Fixture(identity: identity);
         var bytes = header.ToArray();
         BinaryPrimitives.WriteInt64LittleEndian(bytes.AsSpan(6), length);
         using (var file = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None))
@@ -444,7 +444,7 @@ public sealed partial class LargeSaveVerificationWorkerTests : IDisposable
         }
 
         using var reader = File.OpenRead(path);
-        var prefix = OwnedSavePrefixReader.Read(reader, Identity);
+        var prefix = OwnedSavePrefixReader.Read(reader, identity);
         reader.Position = 0;
         var sha256 = Convert.ToHexString(SHA256.HashData(reader));
         var writtenAt = new DateTimeOffset(File.GetLastWriteTimeUtc(path), TimeSpan.Zero);
@@ -452,6 +452,98 @@ public sealed partial class LargeSaveVerificationWorkerTests : IDisposable
             CanonicalStateHash.Combine("verified-owned-last-exit-v1", prefix.FileLength, prefix.GameTick,
                 prefix.SavedAtUtc, prefix.GameVersion, prefix.Peaceful, prefix.Sandbox, prefix.MatchesExpectedIdentity,
                 prefix.PrefixEnd, writtenAt, sha256));
+    }
+
+    [WindowsFact]
+    public async Task ValidatesTheExactUtf8IdentityBoundaryBeforeAdmissionOrFileAccess()
+    {
+        var boundary = new string('\u00e9', OwnedSavePrefixReader.MaximumIdentityBytes / 2);
+        var worker = CreateWorker();
+        var entered = 0;
+        var observed = CreateWorker(() => Interlocked.Increment(ref entered));
+        Assert.Throws<ArgumentException>(() => observed.TryStart(Slot, boundary + "x", Tick,
+            UnknownFingerprint, CancellationToken.None, LargeSaveVerificationWorker.MaximumAge));
+        Assert.False(File.Exists(Save));
+        Assert.Equal(0, entered);
+
+        var expected = WriteFixture(identity: boundary);
+        using var request = Assert.IsType<LargeSaveVerificationWorker.Request>(worker.TryStart(Slot, boundary, Tick,
+            expected.Recovery, CancellationToken.None, LargeSaveVerificationWorker.MaximumAge));
+        await request.Completion.WaitAsync(TestTimeout);
+        using var lease = Take(request);
+        Assert.True(lease.IsBoundToIdentity(boundary));
+    }
+
+    [WindowsFact]
+    public async Task CompetingCancellationAndDisposalReleaseAPendingCandidateOnce()
+    {
+        var expected = WriteFixture();
+        var worker = CreateWorker();
+        using var stop = new CancellationTokenSource();
+        using var request = Start(worker, expected, cancellation: stop.Token);
+        await request.Completion.WaitAsync(TestTimeout);
+        Assert.Throws<IOException>(() => File.OpenWrite(Save).Dispose());
+        Assert.False(request.Released.IsCompleted);
+
+        await Race(stop.Cancel, request.Dispose);
+        await request.Released.WaitAsync(TestTimeout);
+        Assert.Null(request.Take(_ => throw new InvalidOperationException("The pending result was discarded.")));
+        using (File.Open(Save, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
+        await AssertCapacityRecovered(worker, expected);
+    }
+
+    [WindowsFact]
+    public Task CancellationRejectsBlockedAcceptance() => RejectBlockedAcceptance(cancel: true);
+
+    [WindowsFact]
+    public Task DisposalRejectsBlockedAcceptance() => RejectBlockedAcceptance(cancel: false);
+
+    private async Task RejectBlockedAcceptance(bool cancel)
+    {
+        var expected = WriteFixture();
+        var worker = CreateWorker();
+        using var stop = new CancellationTokenSource();
+        using var request = Start(worker, expected, cancellation: stop.Token);
+        await request.Completion.WaitAsync(TestTimeout);
+        using var returnFromAcceptance = new ManualResetEventSlim();
+        var entered = NewSignal();
+        var attempt = Task.Run(() => request.Take(_ =>
+        {
+            entered.SetResult();
+            Assert.True(returnFromAcceptance.Wait(TestTimeout));
+            return true;
+        }));
+
+        try
+        {
+            await entered.Task.WaitAsync(TestTimeout);
+            using var competing = Start(worker, expected);
+            await competing.Completion.WaitAsync(TestTimeout);
+            if (cancel) stop.Cancel();
+            else request.Dispose();
+            Assert.False(request.Released.IsCompleted);
+            Assert.Null(TryStart(worker, expected));
+            Assert.Throws<IOException>(() => File.OpenWrite(Save).Dispose());
+            Assert.Null(request.Take(_ => throw new InvalidOperationException("Only the first consumer may inspect.")));
+        }
+        finally
+        {
+            returnFromAcceptance.Set();
+        }
+
+        Assert.Null(await attempt.WaitAsync(TestTimeout));
+        await request.Released.WaitAsync(TestTimeout);
+        using (File.Open(Save, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
+        await AssertCapacityRecovered(worker, expected);
+    }
+
+    private static async Task AssertCapacityRecovered(LargeSaveVerificationWorker worker, Fingerprints expected)
+    {
+        using var first = Start(worker, expected);
+        await first.Completion.WaitAsync(TestTimeout);
+        using var second = Start(worker, expected);
+        await second.Completion.WaitAsync(TestTimeout);
+        Assert.Null(TryStart(worker, expected));
     }
 
     private static TaskCompletionSource NewSignal() => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

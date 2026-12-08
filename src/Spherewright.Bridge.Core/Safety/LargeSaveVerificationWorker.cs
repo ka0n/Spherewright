@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Text;
 
 [assembly: InternalsVisibleTo("Spherewright.Bridge.Core.Tests")]
 
@@ -50,7 +51,8 @@ public sealed class LargeSaveVerificationWorker
     {
         if (!_paths.TryGetValue(fixedSlot, out var path))
             throw new ArgumentException("The selected slot is not configured.", nameof(fixedSlot));
-        if (string.IsNullOrWhiteSpace(protectedIdentity) || protectedIdentity.Length > OwnedSavePrefixReader.MaximumIdentityBytes)
+        if (string.IsNullOrWhiteSpace(protectedIdentity) || protectedIdentity.Length > OwnedSavePrefixReader.MaximumIdentityBytes
+            || Encoding.UTF8.GetByteCount(protectedIdentity) > OwnedSavePrefixReader.MaximumIdentityBytes)
             throw new ArgumentException("An exact protected identity is required.", nameof(protectedIdentity));
         if (expectedTick < 0)
             throw new ArgumentOutOfRangeException(nameof(expectedTick));
