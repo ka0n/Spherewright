@@ -92,7 +92,6 @@ internal sealed partial class NormalGameActionCoordinator
     { _flightCheckpoints = store; _sessions = sessions; }
     internal void StartVoyagerForTest(ActionRecord action) => StartVoyagerFlightOnMainThread(action);
     private readonly IdempotencyCache<NormalActionCommitResult> _idempotency = new(8, TimeSpan.FromMinutes(1));
-    private readonly BoundedActionHistory<ActionRecord> _actions = new(8, TimeSpan.FromMinutes(1), action => action.Terminal, action => action.OriginalOutcomeMessage is not null);
     internal Func<BridgeError?>? RevalidateDepartureForTest;
     internal ActionRecord StartSameStarForTest(ActionRecord action)
     {

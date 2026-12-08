@@ -62,6 +62,7 @@ internal sealed partial class NormalGameActionCoordinator
         internal Action<int, int, int> Handler => OnGameLogicFrame;
         private void OnGameLogicFrame(int task, int ordinal, int count) => throw new InvalidOperationException("Native is not invoked by this fixture");
     }
+    private readonly NativeIdleTestActions _actions = new();
     internal void ResetIdleNativeShellForTest() { _voyagerRemoteIdleOwner = null; _voyagerRemoteIdleScene = null; }
     internal CheckpointNativeObservation NativeIdleObservation { get; set; } = new();
     internal void RunNativeIdleGuardForTest()
@@ -167,6 +168,17 @@ internal sealed partial class NormalGameActionCoordinator
         internal object Mecha { get; }
     }
     private sealed class NativeLocalWalkSceneBinding { }
+    private sealed class NativeIdleTestActions
+    {
+        private readonly Dictionary<string, ActionRecord> _retained = new();
+        // Keep explicit idle-observer fault states independently of the
+        // synthetic registration and replay receipts used by flight-start tests.
+        internal List<ActionRecord> ActiveValues { get; } = new();
+        internal void Add(string actionId, ActionRecord action) => _retained.Add(actionId, action);
+        internal bool TryGetValue(string actionId, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out ActionRecord? action) =>
+            _retained.TryGetValue(actionId, out action);
+    }
+
     internal sealed partial class NormalActionPlanPayload
     { internal string? VoyagerLocalJourneyId = null; internal NativeIdleTestBlueprint? BlueprintState = null; }
     internal sealed class NativeIdleTestBlueprint { internal NativeIdleTestConstruction? StructuredConstruction = null; }
