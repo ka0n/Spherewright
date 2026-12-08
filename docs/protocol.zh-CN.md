@@ -457,7 +457,7 @@ Sorter-filter 绑定根配置及手持货物，支持无货 Returning 或普通 
 
 远端 LastExit 续接的 Prepared 可选字段 `successfulFlightWitnessRetiredAtGameTick` 披露被主档进度覆盖后退役的成功出航 checkpoint。此字段只作历史来源证明：原成功 action/checkpoint/Journey/Journal 仍精确绑定，矛盾的失败/重载/退役事实即拒绝，完整固定 LastExit 仍须覆盖当前主档及票据最低 tick。退役记录包含在 fresh 证据承诺及确认 digest 中；不恢复 checkpoint 加载能力、不续授权或预算。
 
-导入 prepare 绑定受限当前会话、revision 而不披露内容。只有之后明确回复才允许确认、边界声明与正常保存副本、接管；原始存档不能通过请求寻址。
+导入 prepare 绑定受限的当前会话和修订号，不披露内容。Commit 要求后续明确回复及两项现有声明。当前 host 在 prepare 披露排他原生写入器不可用，并在调度前拒绝 commit。可读的待处理记录跨重启保留原动作的状态和精确幂等键重放。发布所有权前，成功导入必须具备已核验的持有副本谱系、持久 Journal 基线和受保护票据。 [受管副本导入的持久隔离](managed-copy-import.zh-CN.md)
 
 恢复使用当前受保护 token。菜单 `gameLoaded=false` 正常，新 prepare 检查原生预加载、菜单、无 loader、精确源及 Journal，不加载。可用性本身不证明有效期或最终就绪。
 
