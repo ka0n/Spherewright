@@ -752,6 +752,11 @@ internal sealed partial class GameSessionTracker : IDisposable
         if (!_resumeTickets.CanOpenPrimaryWithImportFence(ticket)
             || ManagedCopyImports.Blocker is not null && (!savedWorldOpenOnly || exactLastExitOpen))
             throw new InvalidOperationException("Managed-copy import reconciliation blocks this protected load.");
+        if (ticket.ManagedCopyImportActionId is not null
+            && (resumeSource != OwnedWorldResumeSourceKind.OwnedPrimary || exactLastExitOpen
+                || reauthorizingFixedAutosave0 || homePrimaryDiscard || remoteEvidence is not null
+                || !_resumeTickets.AllowsManagedCopyPrimary(ticket, sourceLease, allowLaterSavedPrimary: savedWorldOpenOnly)))
+            throw new InvalidOperationException("The held primary does not prove the initial managed-copy ticket's provenance.");
 
         if (((GameMain.data is not null || GameMain.isRunning) && !DSPGame.IsMenuDemo)
             || _expectedOwnedSaveName is not null
@@ -814,10 +819,8 @@ internal sealed partial class GameSessionTracker : IDisposable
         if (!savedWorldOpenOnly && !homePrimaryDiscard && remoteEvidence is null && sourceLease is not null && (ticket.GameplayJournalCheckpoint is null
             || !string.IsNullOrWhiteSpace(ticket.QuarantineActionId)
             || !sourceLease.Prefix.MatchesExpectedIdentity
-            || !(OwnedWorldReauthorizationPolicy.AllowsLeaseTick(sourceLease.Prefix.GameTick,
-                    ticket.MinimumGameTick, reauthorizingExpiredPrimary, reauthorizingFixedAutosave0)
-                || resumeSource == OwnedWorldResumeSourceKind.OwnedPrimary
-                    && _resumeTickets.MatchesManagedCopyBaseline(ticket, sourceLease))))
+            || ticket.ManagedCopyImportActionId is null && !OwnedWorldReauthorizationPolicy.AllowsLeaseTick(
+                sourceLease.Prefix.GameTick, ticket.MinimumGameTick, reauthorizingExpiredPrimary, reauthorizingFixedAutosave0)))
             throw new InvalidOperationException("Verified recovery requires its mode-specific tick and a healthy Journal-bearing ticket.");
 
         ResetSavedWorldOpen(clearFailure: true);

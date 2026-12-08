@@ -772,6 +772,12 @@ internal sealed partial class OwnedWorldResumeCoordinator
             rejection = _tickets.ManagedCopyImports.Blocker ?? "The original managed-copy completion receipt is unavailable.";
             return false;
         }
+        if (ticket.ManagedCopyImportActionId is not null
+            && !OwnedWorldResumeTicketStore.SupportsInitialManagedCopyMode(request.RecoveryMode))
+        {
+            rejection = "The initial managed-copy ticket cannot establish lineage for this recovery mode.";
+            return false;
+        }
         if (request.RecoveryMode == OwnedWorldResumeModes.Default && ticket.ManagedCopyImportActionId is not null)
         {
             if (request.RecoveryDeadlineUtc.HasValue || !string.IsNullOrEmpty(request.RecoveryScope)
@@ -792,7 +798,7 @@ internal sealed partial class OwnedWorldResumeCoordinator
             try
             {
                 lease = OwnedSaveRecoveryLease.Open(GameSave.SavePath(ticket.OwnedSaveName), ticket.OwnedSaveName);
-                if (!_tickets.MatchesManagedCopyBaseline(ticket, lease))
+                if (!_tickets.AllowsManagedCopyPrimary(ticket, lease, allowLaterSavedPrimary: false))
                     throw new InvalidDataException("The held primary no longer matches the durable import receipt.");
                 payload = new OwnedWorldResumePlanPayload(ticket, OwnedWorldResumeSourceKind.OwnedPrimary,
                     request, lease, provenance, _sessions.Revision);
@@ -842,9 +848,8 @@ internal sealed partial class OwnedWorldResumeCoordinator
             try
             {
                 lease = OwnedSaveRecoveryLease.Open(GameSave.SavePath(ticket.OwnedSaveName), ticket.OwnedSaveName);
-                if (ticket.ManagedCopyImportActionId is not null && lease.Prefix.GameTick == ticket.MinimumGameTick
-                    && !_tickets.MatchesManagedCopyBaseline(ticket, lease))
-                    throw new InvalidDataException("The import-point primary does not match the durable import receipt.");
+                if (!_tickets.AllowsManagedCopyPrimary(ticket, lease, allowLaterSavedPrimary: true))
+                    throw new InvalidDataException("The saved primary does not prove its managed-copy provenance.");
                 var lastExitPath = GameSave.SavePath(GameSave.LastExit);
                 if (File.Exists(lastExitPath))
                 {
@@ -998,6 +1003,8 @@ internal sealed partial class OwnedWorldResumeCoordinator
                 || request.RecoveryMode == OwnedWorldResumeModes.ReauthorizeVersionChangedPrimary)
             {
                 lease = OwnedSaveRecoveryLease.Open(GameSave.SavePath(ticket.OwnedSaveName), ticket.OwnedSaveName);
+                if (!_tickets.AllowsManagedCopyPrimary(ticket, lease, allowLaterSavedPrimary: false))
+                    throw new InvalidDataException("The protected primary does not match the durable import receipt.");
                 rejection = (request.RecoveryMode == OwnedWorldResumeModes.ReauthorizeVersionChangedPrimary
                     ? OwnedWorldPrimaryMigrationPolicy.ValidateCandidate(ticket.MinimumGameTick,
                         ticket.GameVersion, _tickets.CurrentGameVersion, lease.Prefix)
