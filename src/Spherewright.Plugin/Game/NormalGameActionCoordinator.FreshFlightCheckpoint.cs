@@ -40,6 +40,13 @@ internal sealed partial class NormalGameActionCoordinator
         }
 
         ticket.SavedGameTick = GameMain.gameTick;
+        using var admission = worker.TryReserveCheckpoint(destination, ticket.OwnedSaveName, ticket.SavedGameTick);
+        if (admission is null)
+        {
+            FinishFreshFlightCheckpoint(action, "The shared checkpoint verifier is busy. No save was attempted.");
+            return true;
+        }
+
         var creation = new FlightCheckpointCreation(ticket, destination, action.ActionId, action.IdempotencyKey,
             _sessions.CheckpointVerificationGeneration);
         var nativeEntered = false;
@@ -47,12 +54,19 @@ internal sealed partial class NormalGameActionCoordinator
         var saveConfirmed = false;
         try
         {
+            if (DateTimeOffset.UtcNow >= action.PreparedExpiresAtUtc)
+            {
+                FinishFreshFlightCheckpoint(action, "The original checkpoint admission expired before recording intent.");
+                return true;
+            }
             _flightCheckpoints.BeginCreation(creation);
             intentRecorded = true;
             using var completed = CompletedCheckpointSave.Run(destination, ticket.OwnedSaveName, ticket.GameVersion,
                 ticket.SavedGameTick, name =>
                 {
                     RequireCreationDestination(creation, name);
+                    if (DateTimeOffset.UtcNow >= action.PreparedExpiresAtUtc)
+                        throw new OperationCanceledException("The original checkpoint admission expired before native save.");
                     GameMain.gameName = ticket.OwnedSaveName;
                     nativeEntered = true;
                     return GameSave.SaveCurrentGame(name);
@@ -71,15 +85,12 @@ internal sealed partial class NormalGameActionCoordinator
             var now = DateTimeOffset.UtcNow;
             var remaining = action.PreparedExpiresAtUtc - now;
             var age = remaining < LargeSaveVerificationWorker.MaximumAge ? remaining : LargeSaveVerificationWorker.MaximumAge;
-            var request = age >= TimeSpan.FromMilliseconds(1)
-                ? worker.TryStartCheckpointFirstEvidence(completed, CancellationToken.None, age)
-                : null;
-            if (request is null)
+            if (age < TimeSpan.FromMilliseconds(1))
             {
-                FinishFreshFlightCheckpoint(action, "Verification could not start before expiry or within the shared budget.");
+                FinishFreshFlightCheckpoint(action, "The confirmed save could not be verified within the original admission lifetime.");
                 return true;
             }
-
+            var request = admission.Start(completed, CancellationToken.None, age);
             action.PendingCheckpoint = new PendingFlightCheckpoint(creation, request, now + age);
             action.State = NormalActionStates.WaitingForGame;
             action.Message = "The original native save completed. The protected pre-flight file is being verified before departure.";
@@ -88,7 +99,7 @@ internal sealed partial class NormalGameActionCoordinator
         {
             if (intentRecorded && !nativeEntered)
             {
-                try { _flightCheckpoints.ClearCreation(creation); }
+                try { _flightCheckpoints.ClearUnusedCreation(creation); }
                 catch (Exception cleanupException)
                 {
                     FinishFreshFlightCheckpoint(action,
@@ -97,7 +108,8 @@ internal sealed partial class NormalGameActionCoordinator
                 }
             }
 
-            var uncertain = !intentRecorded || (nativeEntered && !saveConfirmed);
+            var uncertain = (!intentRecorded && _flightCheckpoints.OwnsPendingCreation(creation))
+                || (nativeEntered && !saveConfirmed);
             FinishFreshFlightCheckpoint(action,
                 $"The original checkpoint could not be established ({exception.GetType().Name}).", uncertain);
         }
@@ -133,51 +145,30 @@ internal sealed partial class NormalGameActionCoordinator
 
             var creation = pending.Creation;
             var ticket = creation.Ticket;
-            var rejection = "The original owned session, revision or flight prerequisites changed during verification.";
-            OwnedSaveRecoveryLease? held;
-            try
-            {
-                held = request.Take(_ =>
-                {
-                    var session = _sessions.CaptureOnMainThread();
-                    if (ticket.SourceSessionId != action.SessionId || creation.ActionId != action.ActionId
-                        || creation.IdempotencyKey != action.IdempotencyKey || ticket.OriginPlanetId != action.PlanetId
-                        || ticket.DestinationPlanetId != action.Plan.DestinationPlanetId
-                        || action.Terminal || !session.GameLoaded || !session.OwnedBySpherewright
-                        || session.SessionId != ticket.SourceSessionId || session.SaveName != ticket.OwnedSaveName
-                        || _sessions.CheckpointVerificationGeneration != creation.SessionGeneration
-                        // StartActionOnMainThread has advanced revision once since the exact save boundary.
-                        || session.Revision != ticket.SourceRevision + 1 || session.LocalPlanetId != ticket.OriginPlanetId
-                        || session.GameVersion != ticket.GameVersion || session.PeacefulMode != PeacefulModeStates.ConfirmedPeaceful
-                        || session.WriteHealth != WriteHealthStates.Healthy || GameMain.gameTick < ticket.SavedGameTick
-                        || session.WriteBlockers.Any(blocker => blocker.Code != BridgeErrorCodes.ServerBusy
-                            || blocker.Message != FlightCheckpointStore.PendingCreationBlockerMessage))
-                        return false;
-                    RequireCreationDestination(creation, ticket.CheckpointSaveName);
-                    var error = RevalidateInterplanetaryFlightPlanOnMainThread(action.Plan);
-                    if (error is not null) rejection = error.Message;
-                    return error is null && DateTimeOffset.UtcNow < pending.ExpiresAtUtc;
-                });
-            }
-            catch (Exception exception)
-            {
-                FinishFreshFlightCheckpoint(action,
-                    $"Final departure checks could not complete ({exception.GetType().Name}).");
-                return;
-            }
-
-            using var lease = held;
+            using var lease = request.Take(_ => true);
             if (lease is null)
             {
-                FinishFreshFlightCheckpoint(action, rejection);
+                FinishFreshFlightCheckpoint(action, "No live verification lease remained to reconcile the original save.");
+                return;
+            }
+
+            string? rejection;
+            try { rejection = ValidateFreshDepartureOnMainThread(action, pending); }
+            catch (Exception exception)
+            {
+                rejection = $"Final departure checks could not complete ({exception.GetType().Name}).";
+            }
+            if (rejection is not null)
+            {
+                FinishRejectedVerifiedCreation(action, creation, lease, rejection);
                 return;
             }
 
             try
             {
-                if (!_flightCheckpoints.TryPersistFreshDeparture(creation, lease, GameMain.gameTick, pending.ExpiresAtUtc, out rejection))
+                if (!_flightCheckpoints.TryPersistFreshDeparture(creation, lease, GameMain.gameTick, pending.ExpiresAtUtc, out var persistenceRejection))
                 {
-                    FinishFreshFlightCheckpoint(action, rejection);
+                    FinishRejectedVerifiedCreation(action, creation, lease, persistenceRejection);
                     return;
                 }
             }
@@ -205,6 +196,50 @@ internal sealed partial class NormalGameActionCoordinator
                 RecordActionStartOutcomeUnknownOnMainThread(action, exception);
             }
         }
+    }
+
+    private string? ValidateFreshDepartureOnMainThread(ActionRecord action, PendingFlightCheckpoint pending)
+    {
+        var creation = pending.Creation;
+        var ticket = creation.Ticket;
+        var session = _sessions.CaptureOnMainThread();
+        if (ticket.SourceSessionId != action.SessionId || creation.ActionId != action.ActionId
+            || creation.IdempotencyKey != action.IdempotencyKey || ticket.OriginPlanetId != action.PlanetId
+            || ticket.DestinationPlanetId != action.Plan.DestinationPlanetId
+            || action.Terminal || !session.GameLoaded || !session.OwnedBySpherewright
+            || session.SessionId != ticket.SourceSessionId || session.SaveName != ticket.OwnedSaveName
+            || _sessions.CheckpointVerificationGeneration != creation.SessionGeneration
+            // StartActionOnMainThread has advanced revision once since the exact save boundary.
+            || session.Revision != ticket.SourceRevision + 1 || session.LocalPlanetId != ticket.OriginPlanetId
+            || session.GameVersion != ticket.GameVersion || session.PeacefulMode != PeacefulModeStates.ConfirmedPeaceful
+            || session.WriteHealth != WriteHealthStates.Healthy || GameMain.gameTick < ticket.SavedGameTick
+            || session.WriteBlockers.Any(blocker => blocker.Code != BridgeErrorCodes.ServerBusy
+                || blocker.Message != FlightCheckpointStore.PendingCreationBlockerMessage))
+            return "The original action, owned session, revision or write admission changed during verification.";
+        RequireCreationDestination(creation, ticket.CheckpointSaveName);
+        var error = RevalidateInterplanetaryFlightPlanOnMainThread(action.Plan);
+        if (error is not null) return error.Message;
+        return DateTimeOffset.UtcNow >= pending.ExpiresAtUtc ? "The original departure admission expired." : null;
+    }
+
+    private void FinishRejectedVerifiedCreation(ActionRecord action, FlightCheckpointCreation creation,
+        OwnedSaveRecoveryLease lease, string rejection)
+    {
+        // Never retire a different action's marker. All other refusal reasons
+        // are compatible with retirement if the exact unpublished file is still held.
+        try
+        {
+            if (action.ActionId != creation.ActionId || action.IdempotencyKey != creation.IdempotencyKey
+                || !_flightCheckpoints.TryRetireUnpublishedCreation(creation, lease))
+                rejection += " The exact unpublished save and creation marker still require reconciliation.";
+        }
+        catch (Exception exception)
+        {
+            FinishFreshFlightCheckpoint(action,
+                $"{rejection} The creation marker could not be retired ({exception.GetType().Name}).", uncertain: true);
+            return;
+        }
+        FinishFreshFlightCheckpoint(action, rejection);
     }
 
     private static void CancelFreshFlightCheckpoint(ActionRecord action, PendingFlightCheckpoint pending, string reason)

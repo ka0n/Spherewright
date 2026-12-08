@@ -62,6 +62,9 @@ internal sealed class UserSaveImportCoordinator
                 "Enable writes and restart DSP before preparing an import."));
         }
 
+        if (_sessions.GetCheckpointCreationBlocker(CheckpointCreationOperation.ManagedCopyImport) is { } creationBlocker)
+            return GameCallResult<PreparedUserSaveImportPlan>.Failed(creationBlocker);
+
         if (!_sessions.TryGetCurrentUnownedImportCandidateOnMainThread(
                 requestedSessionId,
                 out var candidateData,
@@ -210,6 +213,9 @@ internal sealed class UserSaveImportCoordinator
                 false,
                 "Do not retry with a new key; inspect the retained action and manually reload the intended original world before starting a new flow."));
         }
+
+        if (_sessions.GetCheckpointCreationBlocker(CheckpointCreationOperation.ManagedCopyImport) is { } creationBlocker)
+            return GameCallResult<UserSaveImportResult>.Failed(creationBlocker);
 
         if (!_idempotency.HasCapacity(requestedSessionId!))
         {

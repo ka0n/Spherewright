@@ -630,6 +630,41 @@ public sealed partial class OwnedWorldAutosaveCoordinatorIntegrationTests
         Assert.Equal(journal, File.ReadAllBytes(fixture.JournalPath));
     }
 
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public void RestartedCreationFenceAllowsOnlyTheExactProtectedPrimaryAndKeepsDisclosure(
+        bool sameIdentity, bool fixedAutosave)
+    {
+        using var fixture = new Fixture(ActiveMode);
+        var checkpoints = new FlightCheckpointStore("synthetic-bridge", Version, new ManualLogSource(), fixture.Handoff);
+        var ticket = checkpoints.CreateDraft(sameIdentity ? Identity : "different-synthetic-world",
+            "source-session", 1, 104, 201, "player", "star");
+        ticket.SavedGameTick = SavedTick + 1;
+        checkpoints.BeginCreation(new FlightCheckpointCreation(ticket, GameSave.SavePath(ticket.CheckpointSaveName),
+            Guid.NewGuid().ToString("D"), Guid.NewGuid().ToString("D"), 1));
+        var restarted = new FlightCheckpointStore("synthetic-bridge", Version, new ManualLogSource(), fixture.Handoff);
+        fixture.Sessions.RemoteResumeCheckpoints = restarted;
+        var request = fixedAutosave ? fixture.Request() : new PrepareOwnedWorldResumeRequest { ResumeToken = fixture.Token };
+        var prepared = fixture.Coordinator.PrepareOnMainThread(request);
+        Assert.True(prepared.Success, prepared.Error?.Message);
+        var plan = prepared.Value!;
+        var allowed = sameIdentity && !fixedAutosave;
+        Assert.Equal(allowed, plan.CommitAllowedNow);
+        Assert.Equal(!allowed, plan.CommitBlockers.Any(blocker => blocker.Code == BridgeErrorCodes.ServerBusy));
+        var commit = fixedAutosave ? fixture.Confirmed(plan) : new CommitOwnedWorldResumeRequest
+        {
+            PlanToken = plan.PlanToken, IdempotencyKey = Guid.NewGuid().ToString("D"),
+        };
+        var result = fixture.Coordinator.CommitOnMainThread(commit);
+        Assert.Equal(allowed, result.Success);
+        if (!allowed) Assert.Equal(BridgeErrorCodes.ServerBusy, result.Error!.Code);
+        Assert.Equal(allowed ? 1 : 0, DSPGame.LoadCalls);
+        Assert.True(restarted.HasPendingCreation);
+        Assert.Null(restarted.CurrentTicket);
+    }
+
     private sealed class Fixture : IDisposable
     {
         private readonly string _root = Path.Combine(Path.GetTempPath(), "Spherewright", "autosave-coordinator", Guid.NewGuid().ToString("N"));

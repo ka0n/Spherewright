@@ -7,6 +7,43 @@ namespace Spherewright.Plugin.Game;
 
 internal sealed partial class GameSessionTracker
 {
+    internal BridgeError? GetCheckpointCreationBlocker(CheckpointCreationOperation operation, string? resumeIdentity = null)
+    {
+        if (_flightCheckpoints?.HasPendingCreation != true
+            || (operation == CheckpointCreationOperation.ProtectedPrimaryResume && resumeIdentity is not null
+                && _flightCheckpoints.AllowsPendingCreationPrimaryResume(resumeIdentity)))
+            return null;
+
+        return BridgeError.Create(BridgeErrorCodes.ServerBusy, FlightCheckpointStore.PendingCreationBlockerMessage,
+            false, "Preserve the exact checkpoint creation marker and original action for reconciliation.");
+    }
+
+    private SessionState DiscloseCheckpointCreationFence(SessionState state)
+    {
+        if (GetCheckpointCreationBlocker(CheckpointCreationOperation.OwnedWrite) is { } blocker)
+            state.WriteBlockers.Add(new WriteBlocker { Code = blocker.Code, Message = blocker.Message });
+        return state;
+    }
+
+    private List<string> CreateIdleCapabilities()
+    {
+        var capabilities = new List<string> { "bridge.status", "owned-game.resume", "action.read" };
+        if (GetCheckpointCreationBlocker(CheckpointCreationOperation.NewWorld) is null)
+            capabilities.Insert(1, "new-game.create");
+        if (_flightCheckpoints.HasCurrentTicket)
+            capabilities.Add("flight-checkpoint.reload");
+        return capabilities;
+    }
+
+    private List<string> CreateUnownedCapabilities()
+    {
+        var capabilities = new List<string> { "bridge.status", "session.safe-status" };
+        if (_userSaveImportConfigured && _writeHealth == WriteHealthStates.Healthy
+            && GetCheckpointCreationBlocker(CheckpointCreationOperation.ManagedCopyImport) is null)
+            capabilities.Add("user-save.import.prepare");
+        return capabilities;
+    }
+
     private List<WriteBlocker> CreateWriteBlockers(string peacefulState)
     {
         var blockers = new List<WriteBlocker>();
@@ -22,12 +59,8 @@ internal sealed partial class GameSessionTracker
                 Code = BridgeErrorCodes.ServerBusy,
                 Message = "The original checkpoint reload is unresolved; poll its exact action before any new write."
             });
-        if (_flightCheckpoints.HasPendingCreation)
-            blockers.Add(new WriteBlocker
-            {
-                Code = BridgeErrorCodes.ServerBusy,
-                Message = FlightCheckpointStore.PendingCreationBlockerMessage,
-            });
+        if (GetCheckpointCreationBlocker(CheckpointCreationOperation.OwnedWrite) is { } creationBlocker)
+            blockers.Add(new WriteBlocker { Code = creationBlocker.Code, Message = creationBlocker.Message });
         if (CheckpointReturnHandoffPending)
             blockers.Add(new WriteBlocker
             {
@@ -81,4 +114,13 @@ internal sealed partial class GameSessionTracker
 
         return blockers;
     }
+}
+
+internal enum CheckpointCreationOperation
+{
+    OwnedWrite,
+    NewWorld,
+    ManagedCopyImport,
+    ProtectedPrimaryResume,
+    OtherResume,
 }

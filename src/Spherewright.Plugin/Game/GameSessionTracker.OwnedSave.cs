@@ -1,6 +1,5 @@
 using Spherewright.Bridge.Core.Safety;
 using Spherewright.Contracts.Sessions;
-using Spherewright.Plugin.RuntimeDescriptor;
 
 namespace Spherewright.Plugin.Game;
 
@@ -9,9 +8,9 @@ internal sealed partial class GameSessionTracker
     public bool TrySaveOwnedWorldNowOnMainThread(out string? error, PausedOwnedSaveBinding? preservation = null)
     {
         error = null;
-        if (_flightCheckpoints.HasPendingCreation)
+        if (GetCheckpointCreationBlocker(CheckpointCreationOperation.OwnedWrite) is { } creationBlocker)
         {
-            error = FlightCheckpointStore.PendingCreationBlockerMessage;
+            error = creationBlocker.Message;
             return false;
         }
         if (preservation is not null && !ValidatePausedOwnedSave(preservation, out error)) return false;

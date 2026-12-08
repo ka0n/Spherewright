@@ -80,44 +80,104 @@ public sealed class LargeSaveVerificationWorker
     {
         if (!IsCanonicalRecoveryFingerprint(expectedFingerprint))
             throw new ArgumentException("A canonical upstream recovery fingerprint is required.", nameof(expectedFingerprint));
-        return Start(ResolveSlot(fixedSlot), protectedIdentity, expectedTick, expectedFingerprint,
-            completedSave: null, cancellation, maximumAge);
+        var path = ResolveSlot(fixedSlot);
+        ValidateIdentityAndTick(protectedIdentity, expectedTick);
+        ValidateDeadline(cancellation, maximumAge);
+        return TryReserve()
+            ? StartReserved(path, protectedIdentity, expectedTick, expectedFingerprint, null, cancellation, maximumAge)
+            : null;
     }
 
-    // Only the controlled native creation path can supply a successful save receipt.
-    // Pin that exact file on the caller before yielding to background prefix and hash work.
-    internal Request? TryStartCheckpointFirstEvidence(CompletedCheckpointSave completedSave,
-        CancellationToken cancellation, TimeSpan maximumAge)
+    // Reserve the same execution and outstanding slots used by known-fingerprint
+    // verification before the dispatcher records intent or enters the native writer.
+    internal CheckpointAdmission? TryReserveCheckpoint(string destination, string identity, long tick)
     {
-        var path = ResolveSlot(Path.GetFileName(completedSave.Destination));
-        if (!string.Equals(path, completedSave.Destination, StringComparison.OrdinalIgnoreCase))
-            throw new ArgumentException("The completed save does not match the configured checkpoint destination.", nameof(completedSave));
-        return Start(path, completedSave.Identity, completedSave.Tick, expectedFingerprint: null,
-            completedSave, cancellation, maximumAge);
+        var path = ResolveSlot(Path.GetFileName(destination));
+        if (!string.Equals(path, destination, StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("The selected checkpoint destination is outside the configured slot.", nameof(destination));
+        ValidateIdentityAndTick(identity, tick);
+        return TryReserve() ? new CheckpointAdmission(this, path, identity, tick) : null;
     }
 
     private string ResolveSlot(string fixedSlot) => _resolvePath(fixedSlot)
         ?? throw new ArgumentException("The selected slot is not configured.", nameof(fixedSlot));
 
-    private Request? Start(string path, string protectedIdentity, long expectedTick, string? expectedFingerprint,
-        CompletedCheckpointSave? completedSave, CancellationToken cancellation, TimeSpan maximumAge)
+    private static void ValidateIdentityAndTick(string protectedIdentity, long expectedTick)
     {
         if (string.IsNullOrWhiteSpace(protectedIdentity) || protectedIdentity.Length > OwnedSavePrefixReader.MaximumIdentityBytes
             || Encoding.UTF8.GetByteCount(protectedIdentity) > OwnedSavePrefixReader.MaximumIdentityBytes)
             throw new ArgumentException("An exact protected identity is required.", nameof(protectedIdentity));
         if (expectedTick < 0)
             throw new ArgumentOutOfRangeException(nameof(expectedTick));
+    }
+
+    private static void ValidateDeadline(CancellationToken cancellation, TimeSpan maximumAge)
+    {
         if (maximumAge < TimeSpan.FromMilliseconds(1) || maximumAge > MaximumAge)
             throw new ArgumentOutOfRangeException(nameof(maximumAge));
-
         cancellation.ThrowIfCancellationRequested();
-        Request request;
+    }
+
+    private bool TryReserve()
+    {
         lock (_gate)
         {
-            if (_running || _outstanding >= MaximumOutstanding) return null;
-            request = new Request(cancellation, maximumAge);
+            if (_running || _outstanding >= MaximumOutstanding) return false;
             _running = true;
             _outstanding++;
+            return true;
+        }
+    }
+
+    private void ReleaseUnusedAdmission()
+    {
+        lock (_gate)
+        {
+            _running = false;
+            _outstanding--;
+        }
+    }
+
+    internal sealed class CheckpointAdmission : IDisposable
+    {
+        private LargeSaveVerificationWorker? _worker;
+        private readonly string _path;
+        private readonly string _identity;
+        private readonly long _tick;
+
+        internal CheckpointAdmission(LargeSaveVerificationWorker worker, string path, string identity, long tick)
+        {
+            _worker = worker;
+            _path = path;
+            _identity = identity;
+            _tick = tick;
+        }
+
+        // Pin the positive native receipt's exact file on the caller before
+        // yielding to background prefix and hash work. Bytes are charged here.
+        internal Request Start(CompletedCheckpointSave completedSave, CancellationToken cancellation, TimeSpan maximumAge)
+        {
+            if (!string.Equals(_path, completedSave.Destination, StringComparison.OrdinalIgnoreCase)
+                || _identity != completedSave.Identity || _tick != completedSave.Tick)
+                throw new ArgumentException("The completed save does not match the reserved checkpoint.", nameof(completedSave));
+            ValidateDeadline(cancellation, maximumAge);
+            var worker = Interlocked.Exchange(ref _worker, null)
+                ?? throw new InvalidOperationException("The checkpoint admission is no longer available.");
+            return worker.StartReserved(_path, _identity, _tick, null, completedSave, cancellation, maximumAge);
+        }
+
+        public void Dispose() => Interlocked.Exchange(ref _worker, null)?.ReleaseUnusedAdmission();
+    }
+
+    private Request StartReserved(string path, string protectedIdentity, long expectedTick, string? expectedFingerprint,
+        CompletedCheckpointSave? completedSave, CancellationToken cancellation, TimeSpan maximumAge)
+    {
+        Request request;
+        try { request = new Request(cancellation, maximumAge); }
+        catch
+        {
+            ReleaseUnusedAdmission();
+            throw;
         }
 
         WindowsSaveSlot? slot = null;

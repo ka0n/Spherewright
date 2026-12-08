@@ -232,12 +232,18 @@ public sealed partial class FlightStartCoordinatorIntegrationTests
             Assert.Equal(change is "ticket_write_failure" or "ticket_written_fence_uncertain"
                 ? NormalActionStates.OutcomeUnknown : NormalActionStates.ActionFailed, f.Action.State);
             if (change is "funding" or "prerequisites") Assert.Contains("Synthetic changed " + change, f.Action.Message);
-            Assert.True(f.Store.HasPendingCreation);
+            var fenceRemains = change is "action" or "key" or "root" or "cancel" or "expiry"
+                or "ticket_write_failure" or "ticket_written_fence_uncertain";
+            Assert.Equal(fenceRemains, f.Store.HasPendingCreation);
             Assert.Null(f.Store.CurrentTicket);
-            Assert.Equal(original.ActionId, ReadPending(f).ActionId);
-            Assert.Equal(original.IdempotencyKey, ReadPending(f).IdempotencyKey);
+            if (fenceRemains)
+            {
+                Assert.Equal(original.ActionId, ReadPending(f).ActionId);
+                Assert.Equal(original.IdempotencyKey, ReadPending(f).IdempotencyKey);
+            }
+            else Assert.False(File.Exists(f.PendingPath));
             var restarted = OpenStore(f);
-            Assert.True(restarted.HasPendingCreation);
+            Assert.Equal(fenceRemains, restarted.HasPendingCreation);
             Assert.Null(restarted.CurrentTicket);
             Assert.False(restarted.TryGetActiveTicket(original.Ticket.ReloadToken, out _, out _));
             if (change == "ticket_written_fence_uncertain")

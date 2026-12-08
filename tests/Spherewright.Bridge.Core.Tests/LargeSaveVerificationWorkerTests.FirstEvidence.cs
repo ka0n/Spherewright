@@ -31,8 +31,9 @@ public sealed partial class LargeSaveVerificationWorkerTests
             return true;
         }, () => Tick);
         Assert.NotNull(completed);
-        using var request = Assert.IsType<LargeSaveVerificationWorker.Request>(worker.TryStartCheckpointFirstEvidence(
-            completed, CancellationToken.None, LargeSaveVerificationWorker.MaximumAge));
+        using var admission = Assert.IsType<LargeSaveVerificationWorker.CheckpointAdmission>(
+            worker.TryReserveCheckpoint(path, Identity, Tick));
+        using var request = admission.Start(completed, CancellationToken.None, LargeSaveVerificationWorker.MaximumAge);
         try
         {
             Assert.Throws<IOException>(() => File.OpenWrite(path).Dispose());
@@ -48,7 +49,7 @@ public sealed partial class LargeSaveVerificationWorkerTests
         Assert.Equal(expected.Content, lease.ContentFingerprint);
         Assert.Equal(Tick, lease.Prefix.GameTick);
         Assert.Throws<IOException>(() => Directory.Move(Root, Root + "-moved"));
-        Assert.Throws<InvalidOperationException>(() => worker.TryStartCheckpointFirstEvidence(
+        Assert.Throws<InvalidOperationException>(() => admission.Start(
             completed, CancellationToken.None, LargeSaveVerificationWorker.MaximumAge));
         lease.Dispose();
         await request.Released.WaitAsync(TestTimeout);

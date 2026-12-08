@@ -10,8 +10,11 @@ internal sealed partial class FlightCheckpointStore
 {
     internal const string PendingCreationBlockerMessage =
         "The original pre-flight checkpoint creation requires reconciliation before any new write.";
+    private const int PendingCreationMaximumBytes = 16 * 1024;
     private string _pendingCreationPath = null!;
     private FlightCheckpointCreation? _pendingCreation;
+    private string? _pendingCreationJson;
+    private string? _pendingCreationOwnedIdentity;
     private bool _pendingCreationOnDisk;
     private string? _verificationRoot;
     private LargeSaveVerificationWorker? _verifier;
@@ -45,36 +48,111 @@ internal sealed partial class FlightCheckpointStore
         _pendingCreationPath = Path.Combine(handoffDirectory, "flight-checkpoint-creation.pending.json");
         try
         {
-            // Presence alone fences restart, including interrupted writes, invalid JSON and unreadable records.
-            File.GetAttributes(_pendingCreationPath);
+            // Even an unreadable or partial record fences restart. Its identity
+            // can only narrow the fence for independently authorized primary resume.
+            var record = PluginJson.Deserialize<FlightCheckpointCreation>(ReadPendingCreation());
             _pendingCreationOnDisk = true;
+            if (record?.Ticket is { } ticket && ticket.Version == TicketVersion && ticket.GameVersion == _gameVersion
+                && Guid.TryParseExact(ticket.CheckpointId, "N", out _)
+                && ticket.CheckpointSaveName == GeneratedCheckpointPrefix + ticket.CheckpointId
+                && Path.GetFileName(record.Destination) == ticket.CheckpointSaveName + ".dsv"
+                && Guid.TryParse(record.ActionId, out _) && Guid.TryParse(record.IdempotencyKey, out _)
+                && !string.IsNullOrWhiteSpace(ticket.SourceSessionId) && ticket.SourceRevision > 0
+                && ticket.SavedGameTick >= 0)
+                _pendingCreationOwnedIdentity = ticket.OwnedSaveName;
         }
         catch (FileNotFoundException) { }
-        catch (Exception exception) when (exception is IOException || exception is UnauthorizedAccessException)
+        catch (Exception exception) when (exception is IOException || exception is UnauthorizedAccessException
+            || exception is ArgumentException || exception is Newtonsoft.Json.JsonException)
         {
             _pendingCreationOnDisk = true;
             _logger.LogWarning("Spherewright could not inspect the original checkpoint creation marker.");
         }
     }
 
+    private string ReadPendingCreation()
+    {
+        using var stream = new FileStream(_pendingCreationPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        if (stream.Length > PendingCreationMaximumBytes)
+            throw new InvalidDataException("The checkpoint creation marker exceeds its read bound.");
+        using var reader = new StreamReader(stream, Encoding.UTF8, true);
+        return reader.ReadToEnd();
+    }
+
+    internal bool OwnsPendingCreation(FlightCheckpointCreation creation) => ReferenceEquals(_pendingCreation, creation);
+
+    internal bool AllowsPendingCreationPrimaryResume(string ownedSaveName) =>
+        !string.IsNullOrWhiteSpace(ownedSaveName)
+        && string.Equals(ownedSaveName, _pendingCreationOwnedIdentity, StringComparison.Ordinal);
+
     internal void BeginCreation(FlightCheckpointCreation creation)
     {
         if (HasPendingCreation || HasUnreconciledReload)
             throw new InvalidOperationException(PendingCreationBlockerMessage);
+        var json = PluginJson.Serialize(creation);
+        var bytes = new UTF8Encoding(false).GetBytes(json);
+        if (bytes.Length > PendingCreationMaximumBytes)
+            throw new InvalidDataException("The checkpoint creation marker exceeds its write bound.");
         _pendingCreation = creation;
+        _pendingCreationJson = json;
+        _pendingCreationOwnedIdentity = creation.Ticket.OwnedSaveName;
 
-        // CreateNew and flush, before native code can mutate the generated destination.
-        // Leave the fence in place if creation of this marker has an uncertain outcome.
-        var bytes = new UTF8Encoding(false).GetBytes(PluginJson.Serialize(creation));
-        WindowsCurrentUserSecurity.WriteSecureNewFile(_pendingCreationPath, bytes);
+        try
+        {
+            // CreateNew and flush, before native code can mutate the generated destination.
+            WindowsCurrentUserSecurity.WriteSecureNewFile(_pendingCreationPath, bytes);
+        }
+        catch
+        {
+            // A proved absent marker, before native entry, carries no effects to reconcile.
+            if (PendingCreationMarkerIsAbsent()) ForgetPendingCreation();
+            throw;
+        }
     }
 
-    internal void ClearCreation(FlightCheckpointCreation creation)
+    private bool PendingCreationMarkerIsAbsent()
     {
-        if (!ReferenceEquals(_pendingCreation, creation))
-            throw new InvalidOperationException("Only the original checkpoint creation can be completed.");
-        File.Delete(_pendingCreationPath);
+        try { File.GetAttributes(_pendingCreationPath); }
+        catch (FileNotFoundException) { return true; }
+        catch (Exception exception) when (exception is IOException || exception is UnauthorizedAccessException) { }
+        return false;
+    }
+
+    private void ForgetPendingCreation()
+    {
         _pendingCreation = null;
+        _pendingCreationJson = null;
+        _pendingCreationOwnedIdentity = null;
+    }
+
+    internal void ClearUnusedCreation(FlightCheckpointCreation creation) => ClearCreation(creation);
+
+    internal bool TryRetireUnpublishedCreation(FlightCheckpointCreation creation, OwnedSaveRecoveryLease lease)
+    {
+        if (!MatchesFreshCreationLease(creation, lease)) return false;
+        // The positively completed save is independently verified. Nothing
+        // published or entered native flight. Leave the orphan file untouched.
+        ClearCreation(creation);
+        return true;
+    }
+
+    private void ClearCreation(FlightCheckpointCreation creation)
+    {
+        if (!OwnsPendingCreation(creation) || ReadPendingCreation() != _pendingCreationJson)
+            throw new InvalidDataException("Only the exact original checkpoint creation marker can be cleared.");
+        File.Delete(_pendingCreationPath);
+        ForgetPendingCreation();
+    }
+
+    private bool MatchesFreshCreationLease(FlightCheckpointCreation creation, OwnedSaveRecoveryLease lease)
+    {
+        var ticket = creation.Ticket;
+        return OwnsPendingCreation(creation)
+            && lease.IsBoundToIdentity(ticket.OwnedSaveName) && lease.Prefix.MatchesExpectedIdentity
+            && lease.Prefix.GameTick == ticket.SavedGameTick && lease.Prefix.Peaceful
+            && lease.Prefix.GameVersion == _gameVersion && ticket.GameVersion == _gameVersion
+            && string.Equals(creation.Destination, Path.GetFullPath(GameSave.SavePath(ticket.CheckpointSaveName)),
+                StringComparison.OrdinalIgnoreCase);
     }
 
     internal bool TryPersistFreshDeparture(FlightCheckpointCreation creation, OwnedSaveRecoveryLease lease,
@@ -82,14 +160,11 @@ internal sealed partial class FlightCheckpointStore
     {
         var ticket = creation.Ticket;
         rejection = "The held first evidence does not match the exact pending checkpoint creation.";
-        if (!ReferenceEquals(_pendingCreation, creation) || departureTick < ticket.SavedGameTick
-            || ticket.CheckpointFileFingerprint.Length != 0)
+        if (departureTick < ticket.SavedGameTick || ticket.CheckpointFileFingerprint.Length != 0
+            || !MatchesFreshCreationLease(creation, lease))
             return false;
         ticket.CheckpointFileFingerprint = lease.Fingerprint;
-        if (!IsReloadEligible(ticket) || !MatchesCheckpointLease(ticket, lease)
-            || !string.Equals(creation.Destination, Path.GetFullPath(GameSave.SavePath(ticket.CheckpointSaveName)),
-                StringComparison.OrdinalIgnoreCase))
-            return false;
+        if (!IsReloadEligible(ticket)) return false;
         if (!TryValidatePrimaryCoverage(ticket, out rejection, retireSuperseded: false))
             return false;
 
@@ -99,8 +174,6 @@ internal sealed partial class FlightCheckpointStore
         if (DateTimeOffset.UtcNow >= expiresAtUtc) return false;
         BindAttempt(ticket, creation.ActionId, departureTick);
         Persist(ticket);
-        if (DateTimeOffset.UtcNow >= expiresAtUtc) return false;
-
         ClearCreation(creation);
         _currentTicket = ticket;
         _logger.LogInfo("Spherewright persisted the first-evidence checkpoint and its bound departure.");

@@ -113,6 +113,8 @@ internal sealed partial class OwnedWorldResumeCoordinator
         }
 
         var blockers = new List<WriteBlocker>();
+        if (GetCheckpointCreationResumeBlocker(payload!) is { } creationBlocker)
+            blockers.Add(new WriteBlocker { Code = creationBlocker.Code, Message = creationBlocker.Message });
         if (payload!.RequiresConfirmation)
             blockers.Add(new WriteBlocker
             {
@@ -290,6 +292,16 @@ internal sealed partial class OwnedWorldResumeCoordinator
         });
     }
 
+    private BridgeError? GetCheckpointCreationResumeBlocker(OwnedWorldResumePlanPayload payload)
+    {
+        var protectedPrimary = payload.ResumeSource == OwnedWorldResumeSourceKind.OwnedPrimary
+            && !payload.RemoteContinuation && (payload.Request.RecoveryMode == OwnedWorldResumeModes.Default
+                || payload.Request.RecoveryMode == OwnedWorldResumeModes.OpenSavedPrimary);
+        return _sessions.GetCheckpointCreationBlocker(
+            protectedPrimary ? CheckpointCreationOperation.ProtectedPrimaryResume : CheckpointCreationOperation.OtherResume,
+            payload.Ticket.OwnedSaveName);
+    }
+
     public GameCallResult<OwnedWorldResumeResult> CommitOnMainThread(CommitOwnedWorldResumeRequest request)
     {
         if (!Guid.TryParse(request.IdempotencyKey, out _))
@@ -351,6 +363,8 @@ internal sealed partial class OwnedWorldResumeCoordinator
 
         var readinessError = TestWorldCoordinator.ValidateMainMenuReady();
         var payload = plan.Payload;
+        if (GetCheckpointCreationResumeBlocker(payload) is { } creationBlocker)
+            return GameCallResult<OwnedWorldResumeResult>.Failed(creationBlocker);
         if (payload.RequiresConfirmation
             ? !OwnedWorldReauthorizationPolicy.MatchesConfirmation(request.UserConfirmedInConversation,
                 payload.Fingerprint, request.ConfirmationDigest)
@@ -386,6 +400,16 @@ internal sealed partial class OwnedWorldResumeCoordinator
             if (payload.ReturnOnlyContinuation) error.NativeFirstFailure = _returnOnlyContinuationFailure?.Copy();
             if (payload.FailedLandingRecovery) error.NativeFirstFailure = _failedLandingSourceFailure?.Copy();
             return GameCallResult<OwnedWorldResumeResult>.Failed(error);
+        }
+
+        if (GetCheckpointCreationResumeBlocker(currentPayload!) is { } currentCreationBlocker)
+        {
+            sourceLease?.Dispose();
+            primaryLease?.Dispose();
+            currentPayload!.RemoteEvidence?.Dispose();
+            currentPayload.RemoteJournalLease?.Dispose();
+            currentPayload.RemoteCredentialLease?.Dispose();
+            return GameCallResult<OwnedWorldResumeResult>.Failed(currentCreationBlocker);
         }
 
         var action = new OwnedWorldResumeAction

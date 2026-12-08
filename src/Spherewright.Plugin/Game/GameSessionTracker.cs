@@ -141,6 +141,9 @@ internal sealed partial class GameSessionTracker : IDisposable
             throw new ArgumentException("An owned save name is required.", nameof(saveName));
         }
 
+        if (GetCheckpointCreationBlocker(CheckpointCreationOperation.NewWorld) is { } creationBlocker)
+            throw new InvalidOperationException(creationBlocker.Message);
+
         if (((GameMain.data is not null || GameMain.isRunning) && !DSPGame.IsMenuDemo)
             || _expectedOwnedSaveName is not null
             || _expectedResumeTicket is not null
@@ -464,12 +467,12 @@ internal sealed partial class GameSessionTracker : IDisposable
                 Capabilities = CreateIdleCapabilities(),
             };
             ApplyFlightCheckpointState(idle);
-            return idle;
+            return DiscloseCheckpointCreationFence(idle);
         }
 
         if (!IsCurrentSessionOwned)
         {
-            return new SessionState
+            return DiscloseCheckpointCreationFence(new SessionState
             {
                 BridgeConnected = true,
                 GameLoaded = true,
@@ -486,7 +489,7 @@ internal sealed partial class GameSessionTracker : IDisposable
                 OwnedSaveState = OwnedSaveStates.None,
                 UserSaveImportConfigured = _userSaveImportConfigured,
                 Capabilities = CreateUnownedCapabilities(),
-            };
+            });
         }
 
         var descriptor = _observedData.gameDesc;
@@ -539,29 +542,6 @@ internal sealed partial class GameSessionTracker : IDisposable
         return owned;
     }
 
-    private List<string> CreateIdleCapabilities()
-    {
-        var capabilities = new List<string> { "bridge.status", "new-game.create", "owned-game.resume", "action.read" };
-        if (_flightCheckpoints.HasCurrentTicket)
-        {
-            capabilities.Add("flight-checkpoint.reload");
-        }
-
-        return capabilities;
-    }
-
-    private List<string> CreateUnownedCapabilities()
-    {
-        var capabilities = new List<string> { "bridge.status", "session.safe-status" };
-        if (_userSaveImportConfigured
-            && string.Equals(_writeHealth, WriteHealthStates.Healthy, StringComparison.Ordinal))
-        {
-            capabilities.Add("user-save.import.prepare");
-        }
-
-        return capabilities;
-    }
-
     public bool TryGetCurrentUnownedImportCandidateOnMainThread(
         string? requestedSessionId,
         out GameData? data,
@@ -570,6 +550,11 @@ internal sealed partial class GameSessionTracker : IDisposable
         UpdateOnMainThread();
         data = null;
         rejection = string.Empty;
+        if (GetCheckpointCreationBlocker(CheckpointCreationOperation.ManagedCopyImport) is { } creationBlocker)
+        {
+            rejection = creationBlocker.Message;
+            return false;
+        }
         if (!GameLoaded || _observedData is null || GameMain.data is null)
         {
             rejection = "No ordinary game is loaded.";

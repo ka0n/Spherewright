@@ -7,7 +7,7 @@ namespace Spherewright.Plugin.Game;
 
 // TEST ONLY. The production coordinator and ticket store are linked, but these
 // native/session substitutes do NOT prove Unity loading, adoption or ACLs.
-internal static class TestWorldCoordinator
+internal sealed partial class TestWorldCoordinator
 {
     internal static BridgeError? ReadinessError;
     internal static BridgeError? ValidateMainMenuReady() => ReadinessError;
