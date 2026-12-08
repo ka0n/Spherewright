@@ -10,6 +10,8 @@ internal sealed partial class FlightCheckpointStore
 {
     internal const string PendingCreationBlockerMessage =
         "The original pre-flight checkpoint creation requires reconciliation before any new write.";
+    internal const string VerificationRootChangedRecovery =
+        "Reconcile outstanding requests and leases, then reinitialize the shared checkpoint store and verifier through a controlled Plugin host restart.";
     private const int PendingCreationMaximumBytes = 16 * 1024;
     private string _pendingCreationPath = null!;
     private FlightCheckpointCreation? _pendingCreation;

@@ -34,7 +34,7 @@ internal sealed partial class NormalGameActionCoordinator
             var worker = _flightCheckpoints.GetCheckpointVerifier(Path.GetDirectoryName(destination)!, out var rootChanged);
             if (rootChanged)
             {
-                FinishFreshFlightCheckpoint(action, "The save root changed; reinitialize the checkpoint coordinator.");
+                FinishFreshFlightCheckpoint(action, "The checkpoint save root changed. " + FlightCheckpointStore.VerificationRootChangedRecovery);
                 return true;
             }
             if (worker is null) return false;

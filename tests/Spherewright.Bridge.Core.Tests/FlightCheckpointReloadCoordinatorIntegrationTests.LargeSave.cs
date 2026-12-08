@@ -320,7 +320,8 @@ public sealed partial class FlightCheckpointReloadCoordinatorIntegrationTests
         var refused = await Pump(dispatcher, coordinator.PrepareAsync(
             dispatcher, fixture.PrepareRequest(), ReloadTimeout, CancellationToken.None));
         Assert.Equal(BridgeErrorCodes.StaleState, refused.Error!.Code);
-        Assert.Contains("reinitialize", refused.Error.Recovery);
+        Assert.Contains("reinitialize the shared checkpoint store and verifier", refused.Error.Recovery);
+        Assert.Contains("Plugin host restart", refused.Error.Recovery);
         Assert.Equal(holdLease ? 2 : 1, hashes);
         Assert.Equal(0, DSPGame.DispatchCalls);
         Assert.False(fixture.ReadDurableTicket().ReloadPending);

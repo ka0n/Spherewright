@@ -189,7 +189,7 @@ internal sealed class FlightCheckpointReloadCoordinator
         if (rootChanged)
             return GameCallResult<CheckpointVerification>.Failed(BridgeError.Create(BridgeErrorCodes.StaleState,
                 "The checkpoint save root changed after verifier initialization.", false,
-                "Reconcile any outstanding requests and reinitialize the checkpoint coordinator before using the changed root."));
+                FlightCheckpointStore.VerificationRootChangedRecovery));
         if (worker is null) return null;
 
         return GameCallResult<CheckpointVerification>.Succeeded(
