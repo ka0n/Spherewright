@@ -80,10 +80,12 @@ public sealed partial class LargeSaveVerificationWorkerTests
         var otherPath = Path.Combine(Root, OtherSlot);
         using (var over = File.OpenWrite(otherPath)) over.SetLength(over.Length + 1);
 
-        var worker = CreateWorker();
+        var copy = NewManagedCopy();
+        var worker = new LargeSaveVerificationWorker(Root, Slot, OtherSlot, Path.GetFileName(copy.Path));
         using var first = Start(worker, primary);
         await first.Completion.WaitAsync(TestTimeout);
         using var firstLease = Take(first);
+        Assert.Null(worker.TryReserveManagedCopy(copy.Path, copy.Identity, Tick, copy.Action));
         using (var rejected = Start(worker, secondary, slot: OtherSlot))
         {
             Assert.Contains("aggregate held-byte budget", (await Assert.ThrowsAsync<InvalidDataException>(
@@ -103,6 +105,8 @@ public sealed partial class LargeSaveVerificationWorkerTests
 
         firstLease.Dispose();
         await first.Released.WaitAsync(TestTimeout);
+        using (var import = worker.TryReserveManagedCopy(copy.Path, copy.Identity, Tick, copy.Action))
+            Assert.NotNull(import);
         using var again = Start(worker, primary);
         await again.Completion.WaitAsync(TestTimeout);
         using var againLease = Take(again);

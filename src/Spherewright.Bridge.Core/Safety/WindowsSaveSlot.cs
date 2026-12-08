@@ -84,11 +84,7 @@ internal sealed class WindowsSaveSlot : IDisposable
         var handle = OpenChecked(fixedPath, isDirectory: false, out var information);
         try
         {
-            var actual = new StringBuilder(264);
-            var length = GetFinalPathNameByHandle(handle, actual, (uint)actual.Capacity, 0);
-            if (length == 0 || length >= actual.Capacity
-                || !string.Equals(actual.ToString(), @"\\?\" + fixedPath, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidDataException("The verified handle did not resolve to the configured native slot.");
+            RequireExactFinalPath(handle, fixedPath);
             writtenAt = WriteTime(information);
             return new FileStream(handle, FileAccess.Read, 4096, isAsync: false);
         }
@@ -97,6 +93,26 @@ internal sealed class WindowsSaveSlot : IDisposable
             handle.Dispose();
             throw;
         }
+    }
+
+    internal static DateTimeOffset CheckHeldWriterFile(FileStream file, string fixedPath, Action checkBudget)
+    {
+        checkBudget();
+        if (!file.CanRead || !file.CanSeek)
+            throw new InvalidDataException("The original writer handle must support bounded reading and seeking.");
+        var handle = file.SafeFileHandle;
+        var information = ReadInformation(handle, isDirectory: false);
+        RequireExactFinalPath(handle, fixedPath);
+        return WriteTime(information);
+    }
+
+    private static void RequireExactFinalPath(SafeFileHandle handle, string fixedPath)
+    {
+        var actual = new StringBuilder(264);
+        var length = GetFinalPathNameByHandle(handle, actual, (uint)actual.Capacity, 0);
+        if (length == 0 || length >= actual.Capacity
+            || !string.Equals(actual.ToString(), @"\\?\" + fixedPath, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("The verified handle did not resolve to the configured native slot.");
     }
 
     internal static void RequireUnchanged(FileStream file, DateTimeOffset writtenAt)

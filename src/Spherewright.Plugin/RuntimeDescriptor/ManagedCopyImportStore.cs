@@ -13,8 +13,6 @@ internal sealed class ManagedCopyImportStore
 {
     private const int MaximumRecordBytes = 16 * 1024;
     internal const string PendingFileName = "managed-copy-import.pending.json";
-    private static readonly Regex GeneratedName = new Regex(
-        @"\ASpherewright_Imported_[0-9]{8}_[0-9]{6}_[0-9a-f]{32}\z", RegexOptions.CultureInvariant);
     private static readonly Regex Digest = new Regex(@"\A[0-9a-f]{64}\z", RegexOptions.CultureInvariant);
     private readonly string _directory;
     private readonly string _pendingPath;
@@ -192,7 +190,7 @@ internal sealed class ManagedCopyImportStore
         && (intent.GameVersion == OwnedWorldVersionCompatibilityPolicy.SourceVersion
             || OwnedWorldVersionCompatibilityPolicy.IsResearchedTarget(intent.GameVersion))
         && IsDigest(intent.SourceIdentity) && IsCanonicalDigest(intent.ObservedWorld) && IsCanonicalDigest(intent.RequestFingerprint)
-        && intent.CopyName is not null && GeneratedName.IsMatch(intent.CopyName)
+        && SpherewrightSaveNameFactory.IsImportedWorldName(intent.CopyName)
         && intent.SourceIdentity != GameplayJournalIdentity.HashOwnedSaveIdentity(intent.CopyName)
         && !string.IsNullOrWhiteSpace(intent.Destination)
         && Path.IsPathRooted(intent.Destination) && Path.GetFullPath(intent.Destination) == intent.Destination

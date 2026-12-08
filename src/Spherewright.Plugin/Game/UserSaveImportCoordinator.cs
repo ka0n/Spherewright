@@ -17,11 +17,12 @@ internal sealed class UserSaveImportCoordinator
     private readonly bool _enabled;
     private readonly bool _writesConfigured;
     private readonly GameSessionTracker _sessions;
-    private readonly Func<string, long, OwnedWorldGameplayJournalCheckpoint> _attachJournal;
+    private readonly Func<string, long, Func<OwnedWorldGameplayJournalCheckpoint>> _captureJournal;
     private readonly PreparedPlanStore<UserSaveImportPlanPayload> _plans;
     private readonly IdempotencyCache<UserSaveImportResult> _idempotency;
     private readonly Dictionary<string, ActionResultSnapshot> _actions =
         new Dictionary<string, ActionResultSnapshot>(StringComparer.Ordinal);
+    private (ManagedCopyImport.Verification Verification, ActionResultSnapshot Action, UserSaveImportResult Result)? _pending;
 
     public UserSaveImportCoordinator(
         bool enabled,
@@ -30,12 +31,12 @@ internal sealed class UserSaveImportCoordinator
         int idempotencyRetentionMinutes,
         int idempotencyCapacity,
         GameSessionTracker sessions,
-        Func<string, long, OwnedWorldGameplayJournalCheckpoint> attachJournal)
+        Func<string, long, Func<OwnedWorldGameplayJournalCheckpoint>> captureJournal)
     {
         _enabled = enabled;
         _writesConfigured = writesConfigured;
         _sessions = sessions;
-        _attachJournal = attachJournal;
+        _captureJournal = captureJournal;
         _plans = new PreparedPlanStore<UserSaveImportPlanPayload>(
             TimeSpan.FromSeconds(planLifetimeSeconds),
             8);
@@ -369,9 +370,40 @@ internal sealed class UserSaveImportCoordinator
             actionId,
             request.IdempotencyKey,
             fingerprint,
-            _attachJournal,
+            _captureJournal,
             out var savedGameTick,
+            out var verification,
             out var message);
+        if (verification is not null)
+        {
+            _pending = (verification, action, accepted);
+            action.Message = message;
+        }
+        else FinishAction(action, accepted, outcome, savedGameTick, message);
+        return GameCallResult<UserSaveImportResult>.Succeeded(CloneAsReplay(accepted, false));
+    }
+
+    internal void UpdateOnMainThread()
+    {
+        if (_pending is not { } pending || !pending.Verification.Completion.IsCompleted) return;
+        _pending = null;
+        using var verification = pending.Verification;
+        var outcome = verification.FinishOnMainThread(out var message);
+        FinishAction(pending.Action, pending.Result, outcome, verification.SavedTick, message);
+    }
+
+    internal void CancelPendingOnMainThread()
+    {
+        if (_pending is not { } pending) return;
+        _pending = null;
+        pending.Verification.Dispose();
+        FinishAction(pending.Action, pending.Result, ManagedCopyImportOutcome.Unresolved, pending.Verification.SavedTick,
+            "The original managed-copy verification was stopped. The protected import remains fenced for reconciliation.");
+    }
+
+    private static void FinishAction(ActionResultSnapshot action, UserSaveImportResult accepted,
+        ManagedCopyImportOutcome outcome, long savedGameTick, string message)
+    {
         var published = outcome == ManagedCopyImportOutcome.Published;
         var completed = published || outcome == ManagedCopyImportOutcome.CompletedUnpublished;
         action.CompletedAtGameTick = GameMain.gameTick;
@@ -385,10 +417,9 @@ internal sealed class UserSaveImportCoordinator
         action.Message = message;
 
         accepted.State = action.State;
-        accepted.SessionId = published ? payload.SessionId : null;
-        accepted.PlanetId = published ? planetId : null;
+        accepted.SessionId = published ? action.SessionId : null;
+        accepted.PlanetId = published ? action.PlanetId : null;
         accepted.SavedGameTick = completed ? savedGameTick : null;
-        return GameCallResult<UserSaveImportResult>.Succeeded(CloneAsReplay(accepted, false));
     }
 
     public bool TryGetActionResultOnMainThread(string actionId, out ActionResultSnapshot? result)

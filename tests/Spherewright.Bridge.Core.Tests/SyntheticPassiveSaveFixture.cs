@@ -14,7 +14,7 @@ internal sealed class SyntheticPassiveSaveFixture
     internal SyntheticPassiveSaveFixture(float configured = 0f, float effective = 0f,
         int astroRows = 2, int journals = 2, bool reverseAchievements = false,
         bool fractionator = true, bool shield = true, string? firstAstroName = null,
-        int extraJournalParameters = 0, bool sandbox = false, int techRows = 1)
+        int extraJournalParameters = 0, bool sandbox = false, int techRows = 1, string identity = Identity)
     {
         using var stream = new MemoryStream();
         using var w = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true);
@@ -30,7 +30,7 @@ internal sealed class SyntheticPassiveSaveFixture
         Account(w);
         w.Write(55UL);
         Mark("data", 13); Mark("patch", 23);
-        Account(w); w.Write(Identity);
+        Account(w); w.Write(identity);
 
         Mark("descriptor", 10);
         Offsets.Add("creationTicks", (int)stream.Position);

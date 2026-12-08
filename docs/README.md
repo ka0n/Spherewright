@@ -47,6 +47,7 @@ The latest formal release is `v0.6.0`, built from `78274df5e93ca912a2d4b6670f7eb
 | Research pause and resume | [Research](research/game-api-research-pause.md) | [中文](research/game-api-research-pause.zh-CN.md) |
 | Surface recovery lifecycle | [Research](research/native-surface-recovery-lifecycle.md) | [中文](research/native-surface-recovery-lifecycle.zh-CN.md) |
 | Dark Fog Passive mode witness | [Research](research/dark-fog-passive-witness.md) | [中文](research/dark-fog-passive-witness.zh-CN.md) |
+| Managed Passive offline integration | [Integration record](managed-passive-integration.md) | [中文](managed-passive-integration.zh-CN.md) |
 
 - [29151 compatibility preflight](validation/native-29151-preflight.md) / [中文](validation/native-29151-preflight.zh-CN.md): exact expired-primary direction, completed-history retention, offline evidence and pending live checks.
 

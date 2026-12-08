@@ -47,6 +47,7 @@
 | 科研暂停与恢复 | [Research](research/game-api-research-pause.md) | [中文](research/game-api-research-pause.zh-CN.md) |
 | 地表恢复流程 | [Research](research/native-surface-recovery-lifecycle.md) | [中文](research/native-surface-recovery-lifecycle.zh-CN.md) |
 | 黑雾 Passive 模式见证 | [Research](research/dark-fog-passive-witness.md) | [中文](research/dark-fog-passive-witness.zh-CN.md) |
+| 受管 Passive 离线集成 | [Integration record](managed-passive-integration.md) | [中文](managed-passive-integration.zh-CN.md) |
 
 - [29151 兼容预检](validation/native-29151-preflight.md) / [中文](validation/native-29151-preflight.zh-CN.md)：精确过期主存档方向、完成历史保留、离线证据及待完成实机检查。
 

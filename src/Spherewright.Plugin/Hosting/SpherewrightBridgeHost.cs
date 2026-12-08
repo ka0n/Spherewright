@@ -17,6 +17,7 @@ internal sealed class SpherewrightBridgeHost : IDisposable
     private readonly GameSessionTracker _sessionTracker;
     private readonly OverseerLogisticsProgressStore _overseerLogisticsProgressStore;
     private readonly GameplayJournalManager _gameplayJournalManager;
+    private readonly UserSaveImportCoordinator _userSaveImportCoordinator;
     private readonly NormalGameActionCoordinator _normalActionCoordinator;
     private readonly ResearchResultAutoAcknowledger _researchResultAutoAcknowledger;
     private readonly BridgeStatusSnapshotProvider _statusProvider;
@@ -44,6 +45,7 @@ internal sealed class SpherewrightBridgeHost : IDisposable
         GameSessionTracker sessionTracker,
         OverseerLogisticsProgressStore overseerLogisticsProgressStore,
         GameplayJournalManager gameplayJournalManager,
+        UserSaveImportCoordinator userSaveImportCoordinator,
         NormalGameActionCoordinator normalActionCoordinator,
         ResearchResultAutoAcknowledger researchResultAutoAcknowledger,
         BridgeStatusSnapshotProvider statusProvider,
@@ -58,6 +60,7 @@ internal sealed class SpherewrightBridgeHost : IDisposable
         _sessionTracker = sessionTracker;
         _overseerLogisticsProgressStore = overseerLogisticsProgressStore;
         _gameplayJournalManager = gameplayJournalManager;
+        _userSaveImportCoordinator = userSaveImportCoordinator;
         _normalActionCoordinator = normalActionCoordinator;
         _researchResultAutoAcknowledger = researchResultAutoAcknowledger;
         _statusProvider = statusProvider;
@@ -108,7 +111,7 @@ internal sealed class SpherewrightBridgeHost : IDisposable
             configuration.IdempotencyRetentionMinutes,
             configuration.MaxIdempotencyEntriesPerSession,
             sessionTracker,
-            gameplayJournalManager.AttachManagedCopyBaselineOnMainThread);
+            gameplayJournalManager.CaptureManagedCopyBaselineOnMainThread);
         var overseerLogisticsProgressStore = new OverseerLogisticsProgressStore(
             configuration.RuntimeDescriptorDirectory,
             gameVersion,
@@ -200,6 +203,7 @@ internal sealed class SpherewrightBridgeHost : IDisposable
             sessionTracker,
             overseerLogisticsProgressStore,
             gameplayJournalManager,
+            userSaveImportCoordinator,
             normalActionCoordinator,
             researchResultAutoAcknowledger,
             statusProvider,
@@ -244,6 +248,7 @@ internal sealed class SpherewrightBridgeHost : IDisposable
         _sessionTracker.PumpRemoteResumeInitializationOnMainThread();
         _sessionTracker.UpdateOnMainThread();
         _statusProvider.UpdateGameLoadedOnMainThread(_sessionTracker.GameLoaded);
+        _userSaveImportCoordinator.UpdateOnMainThread();
         _gameplayJournalManager.UpdateOnMainThread();
         _normalActionCoordinator.UpdateOnMainThread();
         _sessionTracker.ObservePausedOwnedSaveOnMainThread();
@@ -270,6 +275,7 @@ internal sealed class SpherewrightBridgeHost : IDisposable
     public void Dispose()
     {
         _normalActionCoordinator.CancelPendingFlightCheckpointOnMainThread();
+        _userSaveImportCoordinator.CancelPendingOnMainThread();
         StopVoyagerLocalPrePlayerControl();
         StopVoyagerNativeControl();
         if (_gameEndHooked)
@@ -328,6 +334,7 @@ internal sealed class SpherewrightBridgeHost : IDisposable
     private void OnNativeGameEnded()
     {
         _normalActionCoordinator.CancelPendingFlightCheckpointOnMainThread();
+        _userSaveImportCoordinator.CancelPendingOnMainThread();
         StopVoyagerLocalPrePlayerControl();
         StopVoyagerNativeControl();
     }

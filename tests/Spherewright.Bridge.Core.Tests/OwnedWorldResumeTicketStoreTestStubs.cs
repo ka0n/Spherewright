@@ -85,6 +85,7 @@ namespace Spherewright.Plugin.Game
         public bool HistoricalCoverageComplete { get; set; }
         public string CreatedAtActualTime { get; set; } = string.Empty;
         public long TrackingStartedAtGameTick { get; set; }
+        public List<int> HistoricalProductionLineItemIds { get; set; } = new();
         public List<GameplayJournalEntry> Entries { get; set; } = new();
     }
 

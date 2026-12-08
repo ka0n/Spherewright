@@ -3,23 +3,35 @@ using System.Security.Cryptography;
 
 namespace Spherewright.Bridge.Core.Safety;
 
-/// <summary>A caller-selected fixed-slot file is held read-only through native asynchronous loading.</summary>
+/// <summary>Holds the exact verified file and its evidence through the consuming operation.</summary>
 public sealed class OwnedSaveRecoveryLease : IDisposable
 {
     public const long MaximumFileBytes = 64L * 1024 * 1024;
     private readonly FileStream _stream;
     private readonly string _protectedIdentity;
+    private readonly string _verifiedPath;
     private readonly Action? _releaseProtection;
     private readonly object _disposeGate = new object();
     private bool _disposed;
 
     internal OwnedSaveRecoveryLease(FileStream stream, OwnedSavePrefixEvidence prefix,
-        DateTimeOffset writtenAtUtc, string contentHash, string protectedIdentity, Action? releaseProtection = null)
+        DateTimeOffset writtenAtUtc, string contentHash, string protectedIdentity, Action? releaseProtection = null,
+        string? verifiedPath = null, PassiveLiveEvidence? passiveWitness = null, Action? checkBudget = null)
     {
         _stream = stream;
         _protectedIdentity = protectedIdentity;
+        _verifiedPath = verifiedPath ?? stream.Name;
         _releaseProtection = releaseProtection;
         Prefix = prefix;
+        if (passiveWitness is not null)
+        {
+            var evidence = PassiveSaveReader.ReadHeldWriter(stream, prefix,
+                checkBudget ?? throw new ArgumentNullException(nameof(checkBudget)));
+            if (passiveWitness.Tick != prefix.GameTick || passiveWitness.Sandbox != prefix.Sandbox
+                || passiveWitness.DescriptorFingerprint != evidence.DescriptorFingerprint)
+                throw new InvalidDataException("The saved Passive mode did not match the original live witness.");
+            PassiveEvidence = evidence;
+        }
         WrittenAtUtc = writtenAtUtc;
         ContentFingerprint = "sha256:" + contentHash.ToLowerInvariant();
         Fingerprint = CanonicalStateHash.Combine("verified-owned-last-exit-v1", prefix.FileLength,
@@ -31,6 +43,7 @@ public sealed class OwnedSaveRecoveryLease : IDisposable
     public DateTimeOffset WrittenAtUtc { get; }
     public string Fingerprint { get; }
     public string ContentFingerprint { get; }
+    internal PassiveSaveEvidence? PassiveEvidence { get; }
 
     // Do not expose either name or the world's seed. These are the immutable
     // creation time/version and galaxy descriptor fields from researched
@@ -38,7 +51,7 @@ public sealed class OwnedSaveRecoveryLease : IDisposable
     public bool IsBoundToIdentity(string expectedIdentity) =>
         string.Equals(_protectedIdentity, expectedIdentity, StringComparison.Ordinal);
 
-    internal bool IsBoundToPath(string exactPath) => string.Equals(_stream.Name, exactPath, StringComparison.Ordinal);
+    internal bool IsBoundToPath(string exactPath) => string.Equals(_verifiedPath, exactPath, StringComparison.Ordinal);
 
     // Compares a loaded native name to the leased file without disclosing it.
     public bool MatchesEmbeddedIdentity(string? actualIdentity) => !string.IsNullOrWhiteSpace(actualIdentity)
@@ -86,11 +99,6 @@ public sealed class OwnedSaveRecoveryLease : IDisposable
     private static OwnedSaveRecoveryLease OpenCore(string fixedSlotPath, string protectedIdentity, bool allowRenamedIdentity)
         => Verify(new FileStream(fixedSlotPath, FileMode.Open, FileAccess.Read, FileShare.Read),
             fixedSlotPath, protectedIdentity, allowRenamedIdentity);
-
-    // The exclusive import writer transfers its flushed, still-held handle.
-    // Keep the existing verification budget and never reopen the save by name.
-    internal static OwnedSaveRecoveryLease VerifyCreatedCopy(FileStream stream, string exactPath, string protectedIdentity) =>
-        Verify(stream, exactPath, protectedIdentity, allowRenamedIdentity: false);
 
     private static OwnedSaveRecoveryLease Verify(FileStream stream, string fixedSlotPath, string protectedIdentity, bool allowRenamedIdentity)
     {

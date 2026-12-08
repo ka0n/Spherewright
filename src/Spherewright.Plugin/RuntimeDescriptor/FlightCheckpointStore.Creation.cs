@@ -23,7 +23,7 @@ internal sealed partial class FlightCheckpointStore
 
     internal bool HasPendingCreation => _pendingCreationOnDisk || _pendingCreation is not null;
 
-    // Creation and reload are selected on the Unity dispatcher and share this root and worker.
+    // Both checkpoint routes and managed-copy import share this root and worker.
     internal LargeSaveVerificationWorker? GetCheckpointVerifier(string root, out bool rootChanged,
         Func<string, LargeSaveVerificationWorker>? createVerifier = null)
     {
@@ -33,7 +33,8 @@ internal sealed partial class FlightCheckpointStore
         try
         {
             _verifier = createVerifier is null
-                ? LargeSaveVerificationWorker.ForGeneratedSlots(root, GeneratedCheckpointPrefix)
+                ? new LargeSaveVerificationWorker(root, GeneratedCheckpointPrefix, afterFirstChunk: null,
+                    includeManagedCopies: true)
                 : createVerifier(root);
             _verificationRoot = root;
         }

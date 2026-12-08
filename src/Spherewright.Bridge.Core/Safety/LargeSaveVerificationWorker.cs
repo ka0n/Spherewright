@@ -48,7 +48,8 @@ public sealed class LargeSaveVerificationWorker
     public static LargeSaveVerificationWorker ForGeneratedSlots(string protectedRoot, string prefix) =>
         new LargeSaveVerificationWorker(protectedRoot, prefix, afterFirstChunk: null);
 
-    internal LargeSaveVerificationWorker(string protectedRoot, string prefix, Action? afterFirstChunk)
+    internal LargeSaveVerificationWorker(string protectedRoot, string prefix, Action? afterFirstChunk,
+        bool includeManagedCopies = false)
     {
         if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
             throw new PlatformNotSupportedException("Large-save verification requires Windows sharing semantics.");
@@ -57,6 +58,8 @@ public sealed class LargeSaveVerificationWorker
         WindowsSaveSlot.RequireFixedPath(protectedRoot, prefix + Guid.Empty.ToString("N") + extension);
         _resolvePath = slot =>
         {
+            if (includeManagedCopies && IsManagedCopySlot(slot))
+                return WindowsSaveSlot.RequireFixedPath(protectedRoot, slot);
             if (slot.Length != prefix.Length + 32 + extension.Length
                 || !slot.StartsWith(prefix, StringComparison.Ordinal)
                 || !slot.EndsWith(extension, StringComparison.Ordinal)
@@ -66,6 +69,9 @@ public sealed class LargeSaveVerificationWorker
         };
         _afterFirstChunk = afterFirstChunk;
     }
+
+    private static bool IsManagedCopySlot(string slot) => slot.EndsWith(".dsv", StringComparison.Ordinal)
+        && SpherewrightSaveNameFactory.IsImportedWorldName(slot.Substring(0, slot.Length - 4));
 
     public static bool IsCanonicalRecoveryFingerprint(string? value) =>
         value is not null && value.Length == 71 && value.StartsWith("sha256:", StringComparison.Ordinal)
@@ -84,19 +90,47 @@ public sealed class LargeSaveVerificationWorker
         ValidateIdentityAndTick(protectedIdentity, expectedTick);
         ValidateDeadline(cancellation, maximumAge);
         return TryReserve()
-            ? StartReserved(path, protectedIdentity, expectedTick, expectedFingerprint, null, cancellation, maximumAge)
+            ? StartReserved(path, protectedIdentity, expectedTick, expectedFingerprint, null, null, null, cancellation, maximumAge)
             : null;
     }
 
     // Reserve the same execution and outstanding slots used by known-fingerprint
     // verification before the dispatcher records intent or enters the native writer.
-    internal CheckpointAdmission? TryReserveCheckpoint(string destination, string identity, long tick)
+    internal SaveCreationAdmission? TryReserveCheckpoint(string destination, string identity, long tick)
     {
-        var path = ResolveSlot(Path.GetFileName(destination));
-        if (!string.Equals(path, destination, StringComparison.OrdinalIgnoreCase))
+        var slot = Path.GetFileName(destination);
+        var path = ResolveSlot(slot);
+        if (IsManagedCopySlot(slot) || !string.Equals(path, destination, StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("The selected checkpoint destination is outside the configured slot.", nameof(destination));
         ValidateIdentityAndTick(identity, tick);
-        return TryReserve() ? new CheckpointAdmission(this, path, identity, tick) : null;
+        return TryReserve() ? new SaveCreationAdmission(this, path, identity, tick) : null;
+    }
+
+    internal SaveCreationAdmission? TryReserveManagedCopy(string destination, string identity, long tick, string actionId)
+    {
+        var slot = Path.GetFileName(destination);
+        if (!SpherewrightSaveNameFactory.IsImportedWorldName(identity) || slot != identity + ".dsv"
+            || !Guid.TryParseExact(actionId, "D", out _))
+            throw new ArgumentException("The exact generated import slot and original action are required.", nameof(destination));
+        var path = ResolveSlot(slot);
+        if (path != destination)
+            throw new ArgumentException("The exact import destination is outside the configured root.", nameof(destination));
+        ValidateIdentityAndTick(identity, tick);
+        // The size is unknown before creation. Reserve its maximum up front,
+        // then reduce the charge to the length of the actual held writer file.
+        if (!TryReserve(MaximumFileBytes)) return null;
+        var ancestors = new WindowsSaveSlot();
+        try
+        {
+            ancestors.HoldAncestors(path, () => { });
+            return new SaveCreationAdmission(this, path, identity, tick, actionId, ancestors);
+        }
+        catch
+        {
+            ancestors.Dispose();
+            ReleaseUnusedAdmission(MaximumFileBytes);
+            throw;
+        }
     }
 
     private string ResolveSlot(string fixedSlot) => _resolvePath(fixedSlot)
@@ -118,84 +152,115 @@ public sealed class LargeSaveVerificationWorker
         cancellation.ThrowIfCancellationRequested();
     }
 
-    private bool TryReserve()
+    private bool TryReserve(long heldBytes = 0)
     {
         lock (_gate)
         {
-            if (_running || _outstanding >= MaximumOutstanding) return false;
+            if (_running || _outstanding >= MaximumOutstanding || heldBytes > MaximumHeldBytes - _heldBytes) return false;
             _running = true;
             _outstanding++;
+            _heldBytes += heldBytes;
             return true;
         }
     }
 
-    private void ReleaseUnusedAdmission()
+    private void ReleaseUnusedAdmission(long heldBytes = 0)
     {
         lock (_gate)
         {
             _running = false;
             _outstanding--;
+            _heldBytes -= heldBytes;
         }
     }
 
-    internal sealed class CheckpointAdmission : IDisposable
+    internal sealed class SaveCreationAdmission : IDisposable
     {
         private LargeSaveVerificationWorker? _worker;
         private readonly string _path;
         private readonly string _identity;
         private readonly long _tick;
+        private readonly string? _importAction;
+        private readonly WindowsSaveSlot? _importAncestors;
 
-        internal CheckpointAdmission(LargeSaveVerificationWorker worker, string path, string identity, long tick)
+        internal SaveCreationAdmission(LargeSaveVerificationWorker worker, string path, string identity, long tick,
+            string? importAction = null, WindowsSaveSlot? importAncestors = null)
         {
             _worker = worker;
             _path = path;
             _identity = identity;
             _tick = tick;
+            _importAction = importAction;
+            _importAncestors = importAncestors;
         }
 
         // Pin the positive native receipt's exact file on the caller before
         // yielding to background prefix and hash work. Bytes are charged here.
         internal Request Start(CompletedCheckpointSave completedSave, CancellationToken cancellation, TimeSpan maximumAge)
         {
-            if (!string.Equals(_path, completedSave.Destination, StringComparison.OrdinalIgnoreCase)
+            if (_importAction is not null || !string.Equals(_path, completedSave.Destination, StringComparison.OrdinalIgnoreCase)
                 || _identity != completedSave.Identity || _tick != completedSave.Tick)
                 throw new ArgumentException("The completed save does not match the reserved checkpoint.", nameof(completedSave));
             ValidateDeadline(cancellation, maximumAge);
             var worker = Interlocked.Exchange(ref _worker, null)
                 ?? throw new InvalidOperationException("The checkpoint admission is no longer available.");
-            return worker.StartReserved(_path, _identity, _tick, null, completedSave, cancellation, maximumAge);
+            return worker.StartReserved(_path, _identity, _tick, null, completedSave, null, null, cancellation, maximumAge);
         }
 
-        public void Dispose() => Interlocked.Exchange(ref _worker, null)?.ReleaseUnusedAdmission();
+        internal Request Start(CompletedManagedCopySave completedSave, CancellationToken cancellation, TimeSpan maximumAge)
+        {
+            if (_importAction is null || _importAction != completedSave.ActionId || _path != completedSave.Destination
+                || _identity != completedSave.Identity || _tick != completedSave.Tick)
+                throw new ArgumentException("The writer receipt does not match the reserved import.", nameof(completedSave));
+            ValidateDeadline(cancellation, maximumAge);
+            var worker = Interlocked.Exchange(ref _worker, null)
+                ?? throw new InvalidOperationException("The import admission is no longer available.");
+            return worker.StartReserved(_path, _identity, _tick, null, null, completedSave, _importAncestors, cancellation, maximumAge);
+        }
+
+        public void Dispose()
+        {
+            var worker = Interlocked.Exchange(ref _worker, null);
+            if (worker is null) return;
+            try { _importAncestors?.Dispose(); }
+            finally { worker.ReleaseUnusedAdmission(_importAction is null ? 0 : MaximumFileBytes); }
+        }
     }
 
     private Request StartReserved(string path, string protectedIdentity, long expectedTick, string? expectedFingerprint,
-        CompletedCheckpointSave? completedSave, CancellationToken cancellation, TimeSpan maximumAge)
+        CompletedCheckpointSave? completedSave, CompletedManagedCopySave? import, WindowsSaveSlot? slot,
+        CancellationToken cancellation, TimeSpan maximumAge)
     {
+        var reservation = import is null ? 0 : MaximumFileBytes;
         Request request;
         try { request = new Request(cancellation, maximumAge); }
         catch
         {
-            ReleaseUnusedAdmission();
+            try { slot?.Dispose(); }
+            finally { ReleaseUnusedAdmission(reservation); }
             throw;
         }
 
-        WindowsSaveSlot? slot = null;
         FileStream? file = null;
-        long reservation = 0;
         var writtenAt = default(DateTimeOffset);
         try
         {
-            if (completedSave is not null)
+            if (import is not null)
+            {
+                file = import.TakeFile();
+                writtenAt = WindowsSaveSlot.CheckHeldWriterFile(file, path, request.CheckBudget);
+                reservation = Reserve(file.Length, reservation);
+            }
+            else if (completedSave is not null)
             {
                 slot = completedSave.TakeProtection();
                 file = slot.OpenHeldFile(path, request.CheckBudget, out writtenAt);
                 reservation = Reserve(file.Length);
             }
 
-            var version = completedSave?.Version;
+            var version = completedSave?.Version ?? import?.Version;
             request.Completion = Task.Run(() => Verify(path, protectedIdentity, expectedTick, expectedFingerprint,
-                version, request, slot ?? new WindowsSaveSlot(), file, reservation, writtenAt));
+                version, import, request, slot ?? new WindowsSaveSlot(), file, reservation, writtenAt));
             return request;
         }
         catch
@@ -211,7 +276,8 @@ public sealed class LargeSaveVerificationWorker
     }
 
     private void Verify(string path, string protectedIdentity, long expectedTick, string? expectedFingerprint,
-        string? firstEvidenceVersion, Request request, WindowsSaveSlot slot, FileStream? file, long reservation,
+        string? firstEvidenceVersion, CompletedManagedCopySave? import, Request request,
+        WindowsSaveSlot slot, FileStream? file, long reservation,
         DateTimeOffset writtenAt)
     {
         var transferred = false;
@@ -224,15 +290,18 @@ public sealed class LargeSaveVerificationWorker
             }
             request.CheckBudget();
 
+            file.Position = 0;
             var prefix = OwnedSavePrefixReader.Read(file, protectedIdentity);
+            var passive = import?.PassiveWitness;
             if (prefix.FileLength != reservation || !prefix.MatchesExpectedIdentity || prefix.GameTick != expectedTick
-                || (firstEvidenceVersion is not null && (!prefix.Peaceful || prefix.GameVersion != firstEvidenceVersion)))
+                || (firstEvidenceVersion is not null && (prefix.Peaceful != (passive is null) || prefix.GameVersion != firstEvidenceVersion))
+                || (import is not null && prefix.Sandbox != import.Sandbox))
                 throw new InvalidDataException("The held save did not match its required prefix evidence.");
 
             var contentHash = HashFile(file, reservation, request);
             WindowsSaveSlot.RequireUnchanged(file, writtenAt);
             var lease = new OwnedSaveRecoveryLease(file, prefix, writtenAt, contentHash, protectedIdentity,
-                () => CloseAndRelease(request, slot, file: null, reservation));
+                () => CloseAndRelease(request, slot, file: null, reservation), path, passive, request.CheckBudget);
             transferred = true;
             if (expectedFingerprint is not null && !string.Equals(lease.Fingerprint, expectedFingerprint, StringComparison.Ordinal))
             {
@@ -281,15 +350,15 @@ public sealed class LargeSaveVerificationWorker
         return BitConverter.ToString(hash.GetHashAndReset()).Replace("-", string.Empty);
     }
 
-    private long Reserve(long length)
+    private long Reserve(long length, long alreadyReserved = 0)
     {
         if (length <= 0 || length > MaximumFileBytes)
             throw new InvalidDataException("The save exceeds the per-file byte limit.");
         lock (_gate)
         {
-            if (length > MaximumHeldBytes - _heldBytes)
+            if (length > MaximumHeldBytes - _heldBytes + alreadyReserved)
                 throw new InvalidDataException("The save exceeds the aggregate held-byte budget.");
-            _heldBytes += length;
+            _heldBytes += length - alreadyReserved;
             return length;
         }
     }

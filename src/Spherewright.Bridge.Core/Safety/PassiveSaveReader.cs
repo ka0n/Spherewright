@@ -12,15 +12,24 @@ public static class PassiveSaveReader
     private const int MaximumStringBytes = 4096;
 
     /// <summary>
-    /// Reads bounded mode evidence from the held stream that supplied the prefix.
-    /// The caller retains stream ownership and supplies the verification budget check.
+    /// Reads bounded mode evidence. The trusted caller must hold the exact stream that supplied
+    /// the prefix continuously, with writes and deletion excluded, and supply its verification
+    /// budget check. Prefix values alone cannot establish that the stream is the same file.
     /// </summary>
-    public static PassiveSaveEvidence Read(Stream stream, OwnedSavePrefixEvidence prefix, Action checkBudget)
+    public static PassiveSaveEvidence Read(Stream stream, OwnedSavePrefixEvidence prefix, Action checkBudget) =>
+        ReadCore(stream, prefix, checkBudget, writerHandle: false);
+
+    // The successful exclusive writer transfers its original flushed stream.
+    // The worker is its sole owner and uses this handle only for reading.
+    internal static PassiveSaveEvidence ReadHeldWriter(FileStream stream, OwnedSavePrefixEvidence prefix, Action checkBudget) =>
+        ReadCore(stream, prefix, checkBudget, writerHandle: true);
+
+    private static PassiveSaveEvidence ReadCore(Stream stream, OwnedSavePrefixEvidence prefix, Action checkBudget, bool writerHandle)
     {
         if (stream is null) throw new ArgumentNullException(nameof(stream));
         if (prefix is null) throw new ArgumentNullException(nameof(prefix));
         if (checkBudget is null) throw new ArgumentNullException(nameof(checkBudget));
-        if (!stream.CanRead || !stream.CanSeek || stream.CanWrite)
+        if (!stream.CanRead || !stream.CanSeek || (stream.CanWrite && !writerHandle))
             throw new ArgumentException("A readable, seekable, read-only stream is required.", nameof(stream));
 
         checkBudget();

@@ -50,8 +50,8 @@ namespace Spherewright.Plugin.Game
 
         internal ManagedCopyImportOutcome ImportManagedCopyOnMainThread(string session, long revision,
             GameData expected, string observedWorld, string copyName, string action, string key, string request,
-            Func<string, long, OwnedWorldGameplayJournalCheckpoint> attachJournal,
-            out long tick, out string message)
+            Func<string, long, Func<OwnedWorldGameplayJournalCheckpoint>> captureJournal,
+            out long tick, out ManagedCopyImport.Verification? verification, out string message)
         {
             var intent = new ManagedCopyImportIntent
             {
@@ -63,16 +63,20 @@ namespace Spherewright.Plugin.Game
             };
             tick = intent.SavedTick;
             bool Matches(bool adopted) => SessionId == session && Revision == revision && ReferenceEquals(GameMain.data, expected)
+                && !IsCurrentSessionOwned && GameMain.gameTick >= intent.SavedTick && GameSave.SavePath(copyName) == intent.Destination
+                && expected.gameDesc.isPeaceMode == intent.Peaceful && expected.gameDesc.isSandboxMode == intent.Sandbox
+                && !_flightCheckpoints.HasPendingCreation && !_flightCheckpoints.HasUnreconciledReload
                 && (adopted ? expected.gameName == copyName : ObserveImportWorld(expected) == observedWorld);
-            return ManagedCopyImport.Execute(ManagedCopyImports, ImportWriterForTest!, intent, Matches,
-                () => expected.gameName = copyName, () => attachJournal(copyName, intent.SavedTick),
+            return ManagedCopyImport.Start(ManagedCopyImports, ImportWriterForTest!,
+                _flightCheckpoints.GetCheckpointVerifier(GameSave.Root, out _)!, intent, Matches,
+                () => expected.gameName = copyName, () => captureJournal(copyName, intent.SavedTick),
                 checkpoint => _resumeTickets.ArmFromManagedCopyImport(intent, checkpoint),
                 () =>
                 {
                     IsCurrentSessionOwned = true;
                     OwnedSaveName = copyName;
                     Revision++;
-                }, out message);
+                }, out verification, out message);
         }
     }
 }

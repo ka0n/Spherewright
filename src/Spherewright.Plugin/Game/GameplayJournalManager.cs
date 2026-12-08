@@ -371,24 +371,29 @@ internal sealed class GameplayJournalManager : IDisposable
         && GameMain.data?.statistics?.production?.factoryStatPool is not null
         && LDB.recipes?.dataArray is not null && LDB.items?.dataArray is not null;
 
-    internal OwnedWorldGameplayJournalCheckpoint AttachManagedCopyBaselineOnMainThread(string copyName, long savedTick)
+    internal Func<OwnedWorldGameplayJournalCheckpoint> CaptureManagedCopyBaselineOnMainThread(string copyName, long savedTick)
     {
         if (_sessions.IsCurrentSessionOwned || GameMain.gameTick != savedTick || !CanCaptureManagedCopyBaselineOnMainThread())
-            throw new InvalidOperationException("Import journal attachment requires the unpublished world at the save boundary.");
+            throw new InvalidOperationException("Import journal capture requires the unpublished world at the exact save boundary.");
         var identity = GameplayJournalIdentity.HashOwnedSaveIdentity(copyName);
         var document = CreateDocument(identity, identity, fromNewGame: false, savedTick);
         document.HistoricalProductionLineItemIds = document.HistoricalProductionLineItemIds
             .Concat(CaptureProductionLineRegisterCounts().Keys).Distinct().OrderBy(itemId => itemId).ToList();
-        WindowsCurrentUserSecurity.EnsureSecureDirectory(_journalDirectory);
-        PersistDocument(document, Path.Combine(_journalDirectory, $"gameplay-{identity}.json"), replace: false);
-        return new OwnedWorldGameplayJournalCheckpoint
+        // Serialize before leaving this Unity boundary. Publication uses only
+        // these historical bytes and cannot sample advancing native counters.
+        var payload = PluginJson.Serialize(document);
+        return () =>
         {
-            Version = OwnedWorldGameplayJournalCheckpoint.CurrentVersion,
-            JournalId = document.JournalId,
-            TrackingMode = document.TrackingMode,
-            HistoricalCoverageComplete = document.HistoricalCoverageComplete,
-            TrackingStartedAtGameTick = document.TrackingStartedAtGameTick,
-            MinimumDurableThroughSequence = 0,
+            WindowsCurrentUserSecurity.EnsureSecureDirectory(_journalDirectory);
+            PersistDocument(payload, Path.Combine(_journalDirectory, $"gameplay-{identity}.json"), replace: false);
+            return new OwnedWorldGameplayJournalCheckpoint
+            {
+                Version = OwnedWorldGameplayJournalCheckpoint.CurrentVersion,
+                JournalId = identity,
+                TrackingMode = GameplayJournalTrackingModes.AttachedExistingSave,
+                TrackingStartedAtGameTick = savedTick,
+                MinimumDurableThroughSequence = 0,
+            };
         };
     }
 
@@ -646,7 +651,7 @@ internal sealed class GameplayJournalManager : IDisposable
 
         try
         {
-            PersistDocument(_document, _activePath!, replace: true);
+            PersistDocument(PluginJson.Serialize(_document), _activePath!, replace: true);
             _pendingPersist = false;
             _persistenceError = null;
             _durableThroughSequence = _document.Entries
@@ -667,12 +672,12 @@ internal sealed class GameplayJournalManager : IDisposable
         }
     }
 
-    private void PersistDocument(GameplayJournalDocument document, string path, bool replace)
+    private void PersistDocument(string payload, string path, bool replace)
     {
         var temporaryPath = Path.Combine(_journalDirectory, $".gameplay-{Guid.NewGuid():N}.tmp");
         try
         {
-            var content = new UTF8Encoding(false).GetBytes(PluginJson.Serialize(document));
+            var content = new UTF8Encoding(false).GetBytes(payload);
             WindowsCurrentUserSecurity.WriteSecureNewFile(temporaryPath, content);
             if (replace && File.Exists(path)) File.Replace(temporaryPath, path, null, true);
             else File.Move(temporaryPath, path);

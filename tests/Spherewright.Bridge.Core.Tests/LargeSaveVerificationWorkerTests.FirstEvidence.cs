@@ -31,7 +31,7 @@ public sealed partial class LargeSaveVerificationWorkerTests
             return true;
         }, () => Tick);
         Assert.NotNull(completed);
-        using var admission = Assert.IsType<LargeSaveVerificationWorker.CheckpointAdmission>(
+        using var admission = Assert.IsType<LargeSaveVerificationWorker.SaveCreationAdmission>(
             worker.TryReserveCheckpoint(path, Identity, Tick));
         using var request = admission.Start(completed, CancellationToken.None, LargeSaveVerificationWorker.MaximumAge);
         try

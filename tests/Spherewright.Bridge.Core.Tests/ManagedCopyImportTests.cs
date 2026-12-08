@@ -22,6 +22,7 @@ public sealed class ManagedCopyImportTests : IDisposable
     private readonly byte[] _original = { 10, 1, 21, 78 };
     private readonly OwnedWorldResumeTicketStore _tickets;
     private readonly ExclusiveWriter _writer;
+    private readonly FlightCheckpointStore _checkpointStore;
     private readonly GameSessionTracker _session = new();
     private readonly GameData? _previousWorld = GameMain.data;
     private readonly string _previousRoot = GameSave.Root;
@@ -44,7 +45,8 @@ public sealed class ManagedCopyImportTests : IDisposable
         _session.Revision = 8;
         _session.BindImportTicketStore(_tickets);
         _session.ImportWriterForTest = _writer;
-        _session.SetPausedSaveCheckpoints(new FlightCheckpointStore("synthetic-import", GameVersion, new ManualLogSource(), _root));
+        _checkpointStore = new FlightCheckpointStore("synthetic-import", GameVersion, new ManualLogSource(), Handoff);
+        _session.SetPausedSaveCheckpoints(_checkpointStore);
         GameSave.Root = Saves;
         GameMain.gameTick = SavedTick;
         GameMain.data = new GameData
@@ -55,7 +57,7 @@ public sealed class ManagedCopyImportTests : IDisposable
         };
     }
 
-    [Fact]
+    [WindowsImportFact]
     public void CommitHoldsCopyThroughJournalAndTicketPublishesOnceAndPreservesOriginal()
     {
         _writer.BeforeEntry = destination =>
@@ -80,16 +82,18 @@ public sealed class ManagedCopyImportTests : IDisposable
         var request = Confirm(coordinator);
         var result = coordinator.CommitOnMainThread(_session.SessionId, request);
         Assert.True(result.Success);
-        Assert.True(coordinator.TryGetActionResultOnMainThread(result.Value!.ActionId, out var action));
-        Assert.True(result.Value.State == NormalActionStates.Completed, action!.Message);
-        Assert.Equal(SavedTick, result.Value.SavedGameTick);
-        Assert.Equal(_session.SessionId, result.Value.SessionId);
+        Assert.Equal(NormalActionStates.Executing, result.Value!.State);
+        var action = FinishImport(coordinator, result.Value.ActionId);
+        Assert.True(action.Succeeded, action.Message);
+        var originalReplay = coordinator.CommitOnMainThread(_session.SessionId, request).Value!;
+        Assert.Equal(SavedTick, originalReplay.SavedGameTick);
+        Assert.Equal(_session.SessionId, originalReplay.SessionId);
         Assert.True(_session.IsCurrentSessionOwned);
         Assert.Equal(9, _session.Revision);
         Assert.Equal(_session.OwnedSaveName, GameMain.data!.gameName);
         Assert.False(File.Exists(PendingPath));
         Assert.Equal(_original, File.ReadAllBytes(OriginalPath));
-        Assert.True(coordinator.CommitOnMainThread(_session.SessionId, request).Value!.IdempotentReplay);
+        Assert.True(originalReplay.IdempotentReplay);
         Assert.Equal(1, _writer.Calls);
 
         var restarted = Restart();
@@ -103,6 +107,192 @@ public sealed class ManagedCopyImportTests : IDisposable
         Assert.False(ticket.GameplayJournalCheckpoint.HistoricalCoverageComplete);
         Assert.Equal(0, ticket.GameplayJournalCheckpoint.MinimumDurableThroughSequence);
     }
+
+    [WindowsImportFact]
+    public void LargeImportUsesOriginalHandleAndHistoricalBaselineWhileLiveTicksAdvance()
+    {
+        _writer.Length = 65L * 1024 * 1024;
+        using var hashing = new ManualResetEventSlim();
+        using var releaseWorker = new ManualResetEventSlim();
+        var worker = SharedWorker(() =>
+        {
+            hashing.Set();
+            if (!releaseWorker.Wait(TimeSpan.FromSeconds(15))) throw new TimeoutException();
+        });
+        var historicalItem = 1001;
+        var coordinator = new UserSaveImportCoordinator(true, true, 60, 10, 10, _session, (copy, savedTick) =>
+        {
+            Assert.Equal(SavedTick, GameMain.gameTick);
+            Assert.Equal(SavedTick, savedTick);
+            var observedAtSave = historicalItem;
+            return () =>
+            {
+                Assert.Equal(SavedTick + 120, GameMain.gameTick);
+                Assert.True(_writer.HeldHandle!.CanRead);
+                Assert.Throws<IOException>(() => File.OpenWrite(GameSave.SavePath(copy)).Dispose());
+                return AttachJournal(copy, savedTick, GameVersion, observedAtSave);
+            };
+        });
+        var commit = Confirm(coordinator);
+        var result = coordinator.CommitOnMainThread(_session.SessionId, commit).Value!;
+        try
+        {
+            Assert.Equal(NormalActionStates.Executing, result.State);
+            Assert.True(hashing.Wait(TimeSpan.FromSeconds(15)));
+            var pending = Assert.IsType<ManagedCopyImportRecord>(Restart().ManagedCopyImports.Pending);
+            Assert.Equal(ManagedCopyImportStages.NativeCompleted, pending.Stage);
+            Assert.Equal(result.ActionId, pending.Intent.ActionId);
+            Assert.Equal(commit.IdempotencyKey, pending.Intent.IdempotencyKey);
+            Assert.False(_session.IsCurrentSessionOwned);
+            Assert.False(_session.TrySaveOwnedWorldNowOnMainThread(out _));
+            Assert.Null(worker.TryReserveCheckpoint(NewCheckpointPath(), pending.Intent.CopyName, SavedTick));
+            Assert.Throws<IOException>(() => File.Open(pending.Intent.Destination, FileMode.Open,
+                FileAccess.Read, FileShare.Read).Dispose());
+
+            var replay = coordinator.CommitOnMainThread(_session.SessionId, commit).Value!;
+            Assert.True(replay.IdempotentReplay);
+            Assert.Equal(result.ActionId, replay.ActionId);
+            Assert.Equal(NormalActionStates.Executing, replay.State);
+            GameMain.gameTick = SavedTick + 120;
+            historicalItem = 1002;
+        }
+        finally { releaseWorker.Set(); }
+
+        var complete = FinishImport(coordinator, result.ActionId);
+        Assert.True(complete.Succeeded, complete.Message);
+        Assert.Equal(SavedTick + 120, complete.CompletedAtGameTick);
+        Assert.Equal(1, _writer.Calls);
+        Assert.False(_writer.HeldHandle!.CanRead);
+        Assert.True(_session.IsCurrentSessionOwned);
+        var restarted = Restart();
+        var receipt = restarted.ManagedCopyImports.FindCompleted(result.ActionId)!;
+        Assert.Equal(SavedTick, receipt.Intent.SavedTick);
+        Assert.Equal(_writer.Length, new FileInfo(receipt.Intent.Destination).Length);
+        Assert.True(restarted.TryGetActiveTicket(restarted.CurrentResumeToken!, out var ticket, out _));
+        Assert.Equal(SavedTick, ticket!.MinimumGameTick);
+        var journal = PluginJson.Deserialize<GameplayJournalDocument>(File.ReadAllText(Path.Combine(Runtime, "journals",
+            $"gameplay-{ticket.GameplayJournalCheckpoint!.JournalId}.json")))!;
+        Assert.Equal(SavedTick, journal.TrackingStartedAtGameTick);
+        Assert.Equal(new[] { 1001 }, journal.HistoricalProductionLineItemIds);
+        Assert.Empty(journal.Entries);
+    }
+
+    [WindowsImportFact]
+    public void CheckpointReservationRefusesImportBeforeFenceOrWriter()
+    {
+        using var checkpoint = SharedWorker().TryReserveCheckpoint(NewCheckpointPath(), "synthetic-owned", SavedTick);
+        Assert.NotNull(checkpoint);
+        var coordinator = Coordinator();
+        var request = Confirm(coordinator);
+        var result = coordinator.CommitOnMainThread(_session.SessionId, request).Value!;
+        Assert.Equal(NormalActionStates.ActionFailed, result.State);
+        Assert.True(coordinator.TryGetActionResultOnMainThread(result.ActionId, out var failed));
+        Assert.Contains("shared save verifier", failed!.Message);
+        Assert.Null(Restart().ManagedCopyImports.Pending);
+        Assert.Equal(0, _writer.Calls);
+        Assert.False(_session.IsCurrentSessionOwned);
+    }
+
+    [WindowsImportTheory]
+    [InlineData("world")]
+    [InlineData("session")]
+    [InlineData("revision")]
+    [InlineData("identity")]
+    [InlineData("mode")]
+    [InlineData("root")]
+    [InlineData("tick-regression")]
+    public void VerificationCompletionCannotPublishAfterLiveBindingDrift(string drift)
+    {
+        var coordinator = Coordinator();
+        var commit = Confirm(coordinator);
+        var original = coordinator.CommitOnMainThread(_session.SessionId, commit).Value!;
+        Assert.Equal(NormalActionStates.Executing, original.State);
+        switch (drift)
+        {
+            case "world": GameMain.data = new GameData(); break;
+            case "session": _session.SessionId = Guid.NewGuid().ToString("D"); break;
+            case "revision": _session.Revision++; break;
+            case "identity": GameMain.data!.gameName = SourceName; break;
+            case "mode": GameMain.data!.gameDesc.isPeaceMode = false; break;
+            case "root": GameSave.Root = Handoff; break;
+            case "tick-regression": GameMain.gameTick--; break;
+        }
+
+        Assert.Equal(NormalActionStates.OutcomeUnknown, FinishImport(coordinator, original.ActionId).State);
+        var restarted = Restart();
+        var pending = Assert.IsType<ManagedCopyImportRecord>(restarted.ManagedCopyImports.Pending);
+        Assert.Equal(ManagedCopyImportStages.NativeCompleted, pending.Stage);
+        Assert.Equal(original.ActionId, pending.Intent.ActionId);
+        Assert.Equal(commit.IdempotencyKey, pending.Intent.IdempotencyKey);
+        Assert.Null(restarted.CurrentResumeToken);
+        Assert.Null(restarted.ManagedCopyImports.FindCompleted(original.ActionId));
+        Assert.False(_writer.HeldHandle!.CanRead);
+        Assert.False(_session.IsCurrentSessionOwned);
+        Assert.Equal(1, _writer.Calls);
+    }
+
+    [WindowsImportFact]
+    public void StoppingPendingVerificationRetainsOriginalActionAndClosesHandle()
+    {
+        using var hashing = new ManualResetEventSlim();
+        using var releaseWorker = new ManualResetEventSlim();
+        SharedWorker(() =>
+        {
+            hashing.Set();
+            if (!releaseWorker.Wait(TimeSpan.FromSeconds(15))) throw new TimeoutException();
+        });
+        var coordinator = Coordinator();
+        var commit = Confirm(coordinator);
+        var original = coordinator.CommitOnMainThread(_session.SessionId, commit).Value!;
+        try
+        {
+            Assert.Equal(NormalActionStates.Executing, original.State);
+            Assert.True(hashing.Wait(TimeSpan.FromSeconds(15)));
+            coordinator.CancelPendingOnMainThread();
+            Assert.Equal(NormalActionStates.OutcomeUnknown, FinishImport(coordinator, original.ActionId).State);
+        }
+        finally { releaseWorker.Set(); }
+
+        Assert.True(SpinWait.SpinUntil(() => !_writer.HeldHandle!.CanRead, TimeSpan.FromSeconds(15)));
+        var restarted = Restart();
+        Assert.Equal(original.ActionId, restarted.ManagedCopyImports.Pending?.Intent.ActionId);
+        Assert.Equal(commit.IdempotencyKey, restarted.ManagedCopyImports.Pending?.Intent.IdempotencyKey);
+        Assert.Equal(ManagedCopyImportStages.NativeCompleted, restarted.ManagedCopyImports.Pending?.Stage);
+        Assert.False(_session.IsCurrentSessionOwned);
+        Assert.Equal(1, _writer.Calls);
+    }
+
+    [WindowsImportFact]
+    public void ExpiredHeldProofCannotPublishOrRetireTheOriginalImport()
+    {
+        var intent = NewIntent();
+        var liveName = SourceName;
+        var maximumAge = TimeSpan.FromSeconds(2);
+        Assert.Equal(ManagedCopyImportOutcome.Verifying, ManagedCopyImport.Start(_tickets.ManagedCopyImports,
+            _writer, SharedWorker(), intent, adopted => liveName == (adopted ? intent.CopyName : SourceName),
+            () => liveName = intent.CopyName, () => () => throw new InvalidOperationException("The expired proof must not publish a journal."),
+            _ => throw new InvalidOperationException("The expired proof must not arm a ticket."),
+            () => throw new InvalidOperationException("The expired proof must not publish ownership."),
+            out var pending, out _, maximumAge: maximumAge));
+        using var verification = Assert.IsType<ManagedCopyImport.Verification>(pending);
+        Assert.True(SpinWait.SpinUntil(() => verification.Completion.IsCompleted, maximumAge));
+        Assert.True(verification.Completion.IsCompletedSuccessfully);
+        Assert.True(SpinWait.SpinUntil(() => !_writer.HeldHandle!.CanRead, maximumAge + TimeSpan.FromSeconds(2)));
+        Assert.Equal(ManagedCopyImportOutcome.Unresolved, verification.FinishOnMainThread(out _));
+        var restarted = Restart();
+        Assert.Equal(intent.ActionId, restarted.ManagedCopyImports.Pending?.Intent.ActionId);
+        Assert.Equal(intent.IdempotencyKey, restarted.ManagedCopyImports.Pending?.Intent.IdempotencyKey);
+        Assert.Equal(ManagedCopyImportStages.NativeCompleted, restarted.ManagedCopyImports.Pending?.Stage);
+        Assert.Null(restarted.CurrentResumeToken);
+        Assert.Equal(1, _writer.Calls);
+    }
+
+    private LargeSaveVerificationWorker SharedWorker(Action? afterFirstChunk = null) =>
+        _checkpointStore.GetCheckpointVerifier(Saves, out _, root => new LargeSaveVerificationWorker(root,
+            FlightCheckpointStore.GeneratedCheckpointPrefix, afterFirstChunk, includeManagedCopies: true))!;
+
+    private string NewCheckpointPath() =>
+        GameSave.SavePath(FlightCheckpointStore.GeneratedCheckpointPrefix + Guid.NewGuid().ToString("N"));
 
     [Fact]
     public void RefusalOfExistingDestinationOccursBeforeFenceAndNativeEntry()
@@ -148,7 +338,7 @@ public sealed class ManagedCopyImportTests : IDisposable
         Assert.Equal(0, _writer.Calls);
     }
 
-    [Theory]
+    [WindowsImportTheory]
     [InlineData(null, false, false, true)]
     [InlineData(false, false, false, false)]
     [InlineData(true, false, false, true)]
@@ -253,7 +443,7 @@ public sealed class ManagedCopyImportTests : IDisposable
         Assert.Null(Restart().ManagedCopyImports.Blocker);
     }
 
-    [Theory]
+    [WindowsImportTheory]
     [InlineData("false-before", ManagedCopyImportStages.NativePending, false)]
     [InlineData("false-after", ManagedCopyImportStages.NativePending, true)]
     [InlineData("throw-before", ManagedCopyImportStages.NativePending, false)]
@@ -286,7 +476,7 @@ public sealed class ManagedCopyImportTests : IDisposable
         Assert.Equal(1, _writer.Calls);
     }
 
-    [Fact]
+    [WindowsImportFact]
     public void ConclusivelyUnusedPendingRecordIsRetired()
     {
         var matches = 0;
@@ -335,7 +525,7 @@ public sealed class ManagedCopyImportTests : IDisposable
         Assert.False(File.Exists(PendingPath));
     }
 
-    [Theory]
+    [WindowsImportTheory]
     [InlineData("journal", ManagedCopyImportStages.CopyVerified)]
     [InlineData("ticket", ManagedCopyImportStages.JournalReady)]
     [InlineData("runtime-ticket", ManagedCopyImportStages.JournalReady)]
@@ -394,7 +584,7 @@ public sealed class ManagedCopyImportTests : IDisposable
         Assert.Equal(1, _writer.Calls);
     }
 
-    [Fact]
+    [WindowsImportFact]
     public void DurableCompletionSurvivesInterruptedLivePublication()
     {
         var intent = NewIntent();
@@ -410,7 +600,7 @@ public sealed class ManagedCopyImportTests : IDisposable
         Assert.Equal(NormalActionStates.Completed, action!.State);
     }
 
-    [Theory]
+    [WindowsImportTheory]
     [InlineData(OwnedWorldResumeModes.Default)]
     [InlineData(OwnedWorldResumeModes.OpenSavedPrimary)]
     [InlineData(OwnedWorldResumeModes.ReauthorizeExpiredPrimary)]
@@ -443,7 +633,7 @@ public sealed class ManagedCopyImportTests : IDisposable
         Assert.Equal(BridgeErrorCodes.StaleState, resume.PrepareOnMainThread(request).Error?.Code);
     }
 
-    [Theory]
+    [WindowsImportTheory]
     [InlineData(OwnedWorldResumeModes.OpenSavedLastExit)]
     [InlineData(OwnedWorldResumeModes.ReauthorizeFixedAutosave0)]
     [InlineData(OwnedWorldResumeModes.ReauthorizeExpiredAutosave0)]
@@ -470,7 +660,7 @@ public sealed class ManagedCopyImportTests : IDisposable
         Assert.Contains("cannot establish lineage", resume.PrepareOnMainThread(request).Error?.Message);
     }
 
-    [Fact]
+    [WindowsImportFact]
     public void ProgressLossConfirmationCannotAdmitPreImportTick()
     {
         var intent = NewIntent();
@@ -485,7 +675,7 @@ public sealed class ManagedCopyImportTests : IDisposable
         Assert.Equal(BridgeErrorCodes.StaleState, result.Error?.Code);
     }
 
-    [Theory]
+    [WindowsImportTheory]
     [InlineData(false)]
     [InlineData(true)]
     public void LaterSavedPrimaryCanOpenPausedWithOrWithoutHealthyTicketRenewal(bool failRenewal)
@@ -570,7 +760,7 @@ public sealed class ManagedCopyImportTests : IDisposable
         AssertUnreadableFence();
     }
 
-    [Fact]
+    [WindowsImportFact]
     public void OriginalReplayAfterRestartUsesSameActionAndConflictsCannotSave()
     {
         _writer.Fault = "false-after";
@@ -605,7 +795,18 @@ public sealed class ManagedCopyImportTests : IDisposable
     }
 
     private UserSaveImportCoordinator Coordinator(Func<string, long, OwnedWorldGameplayJournalCheckpoint>? attach = null) =>
-        new(true, true, 60, 10, 10, _session, attach ?? AttachJournal);
+        new(true, true, 60, 10, 10, _session, (copy, tick) => () => (attach ?? AttachJournal)(copy, tick));
+
+    private static ActionResultSnapshot FinishImport(UserSaveImportCoordinator coordinator, string actionId)
+    {
+        ActionResultSnapshot? result = null;
+        Assert.True(SpinWait.SpinUntil(() =>
+        {
+            coordinator.UpdateOnMainThread();
+            return coordinator.TryGetActionResultOnMainThread(actionId, out result) && result!.Terminal;
+        }, TimeSpan.FromSeconds(15)));
+        return result!;
+    }
 
     private CommitUserSaveImportRequest Confirm(UserSaveImportCoordinator coordinator)
     {
@@ -645,16 +846,23 @@ public sealed class ManagedCopyImportTests : IDisposable
     {
         var liveName = SourceName;
         store ??= _tickets;
-        return ManagedCopyImport.Execute(store.ManagedCopyImports, writer ?? _writer, intent,
+        var verifier = _checkpointStore.GetCheckpointVerifier(Saves, out _)!;
+        var outcome = ManagedCopyImport.Start(store.ManagedCopyImports, writer ?? _writer, verifier, intent,
             matches ?? (copy => liveName == (copy ? intent.CopyName : SourceName)), () => liveName = intent.CopyName,
-            attach ?? (() => AttachJournal(intent.CopyName, intent.SavedTick, intent.GameVersion)),
+            () => attach ?? (() => AttachJournal(intent.CopyName, intent.SavedTick, intent.GameVersion)),
             arm ?? (checkpoint => store.ArmFromManagedCopyImport(intent, checkpoint)),
-            publish ?? (() => _session.IsCurrentSessionOwned = true), out _);
+            publish ?? (() => _session.IsCurrentSessionOwned = true), out var verification, out _);
+        if (verification is null) return outcome;
+        using (verification)
+        {
+            Assert.True(SpinWait.SpinUntil(() => verification.Completion.IsCompleted, TimeSpan.FromSeconds(15)));
+            return verification.FinishOnMainThread(out _);
+        }
     }
 
     private OwnedWorldGameplayJournalCheckpoint AttachJournal(string copy, long tick) => AttachJournal(copy, tick, GameVersion);
 
-    private OwnedWorldGameplayJournalCheckpoint AttachJournal(string copy, long tick, string version)
+    private OwnedWorldGameplayJournalCheckpoint AttachJournal(string copy, long tick, string version, int? historicalItem = null)
     {
         var id = GameplayJournalIdentity.HashOwnedSaveIdentity(copy);
         var directory = Directory.CreateDirectory(Path.Combine(Runtime, "journals")).FullName;
@@ -663,6 +871,7 @@ public sealed class ManagedCopyImportTests : IDisposable
             Version = 1, JournalId = id, OwnedSaveIdentityHash = id, GameVersion = version,
             TrackingMode = GameplayJournalTrackingModes.AttachedExistingSave, TrackingStartedAtGameTick = tick,
         };
+        if (historicalItem.HasValue) document.HistoricalProductionLineItemIds.Add(historicalItem.Value);
         WindowsCurrentUserSecurity.WriteSecureNewFile(Path.Combine(directory, $"gameplay-{id}.json"),
             System.Text.Encoding.UTF8.GetBytes(PluginJson.Serialize(document)));
         return new OwnedWorldGameplayJournalCheckpoint
@@ -681,12 +890,27 @@ public sealed class ManagedCopyImportTests : IDisposable
         Directory.Delete(_root, recursive: true);
     }
 
+    private sealed class WindowsImportFactAttribute : FactAttribute
+    {
+        public WindowsImportFactAttribute() => Skip = WindowsImportSkip;
+    }
+
+    private sealed class WindowsImportTheoryAttribute : TheoryAttribute
+    {
+        public WindowsImportTheoryAttribute() => Skip = WindowsImportSkip;
+    }
+
+    private static string? WindowsImportSkip => OperatingSystem.IsWindows()
+        ? null : "The shared import verifier requires Windows file-sharing and directory-handle semantics.";
+
     private sealed class ExclusiveWriter(string root) : IManagedCopyWriter
     {
         public string SaveRoot { get; } = root;
         internal int Calls { get; private set; }
         internal string? Fault { get; set; }
         internal int NativeBuild { get; set; } = 29151;
+        internal long Length { get; set; }
+        internal FileStream? HeldHandle { get; private set; }
         internal Action<string>? BeforeEntry { get; set; }
 
         public FileStream? Save(string exactDestination, Action selectCopyIdentity)
@@ -700,6 +924,7 @@ public sealed class ManagedCopyImportTests : IDisposable
             var path = Fault == "substitution" ? Path.Combine(SaveRoot, "substitute.dsv") : exactDestination;
             var copyName = Path.GetFileNameWithoutExtension(exactDestination);
             var file = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.Read);
+            HeldHandle = file;
             try
             {
                 using var prefix = Fault == "wrong-version"
@@ -707,10 +932,17 @@ public sealed class ManagedCopyImportTests : IDisposable
                     : OwnedSavePrefixReaderTests.Fixture(identity: Fault == "wrong-identity" ? SourceName : copyName,
                         sandbox: Fault == "wrong-sandbox", versionPatch: 35, versionBuild: NativeBuild, patch: 23, gameDescVersion: 10);
                 prefix.CopyTo(file);
+                if (Length != 0)
+                {
+                    file.SetLength(Length);
+                    file.Position = 6;
+                    using var header = new BinaryWriter(file, System.Text.Encoding.UTF8, leaveOpen: true);
+                    header.Write(Length);
+                }
                 if (Fault == "wrong-tick") { file.Position = 36; file.WriteByte(0); }
                 if (Fault == "non-peaceful") { file.Position = 19; file.WriteByte(0); }
                 if (Fault == "malformed") file.SetLength(4);
-                if (Fault == "oversize") file.SetLength(OwnedSaveRecoveryLease.MaximumFileBytes + 1);
+                if (Fault == "oversize") file.SetLength(LargeSaveVerificationWorker.MaximumFileBytes + 1);
                 file.Flush(true);
                 if (Fault is "false-after" or "closed-handle") file.Dispose();
                 if (Fault == "throw-after") throw new IOException("Synthetic native failure after mutation.");

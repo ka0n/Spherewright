@@ -25,7 +25,7 @@ internal sealed partial class NormalGameActionCoordinator
 
         FlightCheckpointTicket ticket;
         string destination;
-        LargeSaveVerificationWorker.CheckpointAdmission? reserved;
+        LargeSaveVerificationWorker.SaveCreationAdmission? reserved;
         try
         {
             ticket = _flightCheckpoints.CreateDraft(session.SaveName!, action.SessionId, session.Revision,

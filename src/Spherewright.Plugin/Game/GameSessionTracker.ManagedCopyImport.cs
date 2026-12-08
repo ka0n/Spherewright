@@ -29,9 +29,10 @@ internal sealed partial class GameSessionTracker
 
     internal ManagedCopyImportOutcome ImportManagedCopyOnMainThread(string expectedSessionId, long expectedRevision,
         GameData expectedData, string observedWorld, string copyName, string actionId, string idempotencyKey,
-        string requestFingerprint, Func<string, long, OwnedWorldGameplayJournalCheckpoint> attachJournal,
-        out long savedTick, out string message)
+        string requestFingerprint, Func<string, long, Func<OwnedWorldGameplayJournalCheckpoint>> captureJournal,
+        out long savedTick, out ManagedCopyImport.Verification? verification, out string message)
     {
+        verification = null;
         savedTick = GameMain.gameTick;
         if (_managedCopyWriter is null
             || !UserSaveImportSafetyPolicy.IsEnabled(_writesConfigured, _userSaveImportConfigured)
@@ -90,23 +91,36 @@ internal sealed partial class GameSessionTracker
         bool MatchesWorld(bool copySelected) =>
             UserSaveImportSafetyPolicy.MatchesPreparedCandidate(expectedSessionId, _sessionId,
                 expectedRevision, _revision, expectedData, GameMain.data)
-            && ReferenceEquals(expectedData, _observedData) && !IsCurrentSessionOwned
-            && GameMain.gameTick == boundaryTick && ReferenceEquals(descriptor, expectedData.gameDesc)
+            && GameLoaded && ReferenceEquals(expectedData, _observedData) && !IsCurrentSessionOwned
+            && _writeHealth == WriteHealthStates.Healthy && !_flightCheckpoints.HasPendingCreation
+            && !_flightCheckpoints.HasUnreconciledReload && _expectedOwnedSaveName is null
+            && _expectedResumeTicket is null && _expectedFlightCheckpoint is null && _pendingJournalResumeTicket is null
+            && GameMain.gameTick >= boundaryTick && ReferenceEquals(descriptor, expectedData.gameDesc)
             && ReferenceEquals(planet, expectedData.localPlanet) && expectedData.localLoadedPlanetFactory is not null
             && GameplayJournalManager.CanCaptureManagedCopyBaselineOnMainThread()
             && UnityEngine.Object.FindObjectOfType<GameLoader>() is null
             && string.Equals(expectedData.gameName, copySelected ? copyName : originalName, StringComparison.Ordinal)
+            && Path.GetFullPath(GameSave.SavePath(copyName)) == intent.Destination
             && ObserveImportWorld(expectedData, originalName) == observedWorld
             && GameplayModePolicy.AllowsNormalActions(true, descriptor.isPeaceMode, descriptor.isSandboxMode,
                 GameMain.sandboxToolsEnabled, descriptor.resourceMultiplier);
 
-        return ManagedCopyImport.Execute(ManagedCopyImports, _managedCopyWriter, intent, MatchesWorld,
+        var worker = _flightCheckpoints.GetCheckpointVerifier(Path.GetDirectoryName(intent.Destination)!, out var rootChanged);
+        if (worker is null)
+        {
+            message = rootChanged ? FlightCheckpointStore.VerificationRootChangedRecovery
+                : "Managed-copy import requires the shared verifier on a supported fixed local save root.";
+            return ManagedCopyImportOutcome.Refused;
+        }
+
+        return ManagedCopyImport.Start(ManagedCopyImports, _managedCopyWriter, worker, intent, MatchesWorld,
             () =>
             {
-                if (!MatchesWorld(false)) throw new InvalidOperationException("The native import source changed.");
+                if (!MatchesWorld(false) || GameMain.gameTick != boundaryTick)
+                    throw new InvalidOperationException("The native import source or save-boundary tick changed.");
                 GameMain.gameName = copyName;
             },
-            () => attachJournal(copyName, boundaryTick),
+            () => captureJournal(copyName, boundaryTick),
             checkpoint => _resumeTickets.ArmFromManagedCopyImport(intent, checkpoint),
             () =>
             {
@@ -123,6 +137,6 @@ internal sealed partial class GameSessionTracker
                 _revision = expectedRevision + 1;
                 _ownedData = expectedData;
             },
-            out message);
+            out verification, out message);
     }
 }
