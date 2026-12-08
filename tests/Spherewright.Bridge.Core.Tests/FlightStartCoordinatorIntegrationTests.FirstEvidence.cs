@@ -60,6 +60,14 @@ public sealed partial class FlightStartCoordinatorIntegrationTests
             if (Path.GetDirectoryName(file) != f.Handoff || !Path.GetFileName(file).StartsWith(".flight-checkpoint-"))
                 return;
             var ticket = PluginJson.Deserialize<FlightCheckpointTicket>(System.Text.Encoding.UTF8.GetString(bytes))!;
+            if (ticket.LastAttemptStartedAtGameTick.HasValue)
+            {
+                Assert.True(ticketWriteSeen);
+                Assert.False(f.Store.HasPendingCreation);
+                Assert.Equal(ticket.CheckpointId, f.Action.FlightCheckpointId);
+                Assert.Throws<IOException>(() => File.OpenWrite(path!).Dispose());
+                return;
+            }
             ticketWriteSeen = true;
             Assert.True(f.Store.HasPendingCreation);
             Assert.Null(f.Store.CurrentTicket);
@@ -220,8 +228,8 @@ public sealed partial class FlightStartCoordinatorIntegrationTests
                 case "write_blocker":
                     f.Sessions.Snapshot.WriteBlockers.Add(new WriteBlocker { Code = BridgeErrorCodes.WritesDisabled });
                     break;
-                case "cancel": NormalGameActionCoordinator.CancelDepartureForTest(f.Action); break;
-                case "expiry": NormalGameActionCoordinator.ExpireDepartureForTest(f.Action); break;
+                case "cancel": f.Coordinator.CancelDepartureForTest(f.Action); break;
+                case "expiry": NormalGameActionCoordinator.SetDepartureDeadlineForTest(f.Action, DateTimeOffset.MinValue); break;
                 case "ticket_write_failure": File.WriteAllText(Path.Combine(f.Handoff, ".test-only-fail-secure-write"), "failure"); break;
                 case "ticket_written_fence_uncertain": blockedMarker = File.Open(f.PendingPath, FileMode.Open, FileAccess.Read, FileShare.Read); break;
             }
@@ -232,7 +240,7 @@ public sealed partial class FlightStartCoordinatorIntegrationTests
             Assert.Equal(change is "ticket_write_failure" or "ticket_written_fence_uncertain"
                 ? NormalActionStates.OutcomeUnknown : NormalActionStates.ActionFailed, f.Action.State);
             if (change is "funding" or "prerequisites") Assert.Contains("Synthetic changed " + change, f.Action.Message);
-            var fenceRemains = change is "action" or "key" or "root" or "cancel" or "expiry"
+            var fenceRemains = change is "action" or "key" or "root"
                 or "ticket_write_failure" or "ticket_written_fence_uncertain";
             Assert.Equal(fenceRemains, f.Store.HasPendingCreation);
             Assert.Null(f.Store.CurrentTicket);

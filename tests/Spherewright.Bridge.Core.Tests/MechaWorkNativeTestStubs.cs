@@ -36,7 +36,7 @@ internal sealed class TestProtoSet<T> where T : class
     internal Dictionary<int, T> rows = new();
     internal T? Select(int id) => rows.TryGetValue(id, out var value) ? value : null;
 }
-internal sealed class TestWorkProto { internal int ID; }
+internal sealed class TestWorkProto { internal int ID; internal string name => string.Empty; }
 internal sealed class TestResearchTech
 {
     internal int ID;

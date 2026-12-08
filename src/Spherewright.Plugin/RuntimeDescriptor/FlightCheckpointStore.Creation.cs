@@ -95,12 +95,12 @@ internal sealed partial class FlightCheckpointStore
             throw new InvalidDataException("The checkpoint creation marker exceeds its write bound.");
         _pendingCreation = creation;
         _pendingCreationJson = json;
-        _pendingCreationOwnedIdentity = creation.Ticket.OwnedSaveName;
 
         try
         {
             // CreateNew and flush, before native code can mutate the generated destination.
             WindowsCurrentUserSecurity.WriteSecureNewFile(_pendingCreationPath, bytes);
+            _pendingCreationOwnedIdentity = creation.Ticket.OwnedSaveName;
         }
         catch
         {
@@ -155,30 +155,50 @@ internal sealed partial class FlightCheckpointStore
                 StringComparison.OrdinalIgnoreCase);
     }
 
-    internal bool TryPersistFreshDeparture(FlightCheckpointCreation creation, OwnedSaveRecoveryLease lease,
-        long departureTick, DateTimeOffset expiresAtUtc, out string rejection)
+    internal bool TryPublishFreshCheckpoint(FlightCheckpointCreation creation, OwnedSaveRecoveryLease lease,
+        DateTimeOffset expiresAtUtc, out string rejection)
     {
         var ticket = creation.Ticket;
         rejection = "The held first evidence does not match the exact pending checkpoint creation.";
-        if (departureTick < ticket.SavedGameTick || ticket.CheckpointFileFingerprint.Length != 0
-            || !MatchesFreshCreationLease(creation, lease))
+        if (ticket.CheckpointFileFingerprint.Length != 0 || !MatchesFreshCreationLease(creation, lease))
             return false;
         ticket.CheckpointFileFingerprint = lease.Fingerprint;
         if (!IsReloadEligible(ticket)) return false;
         if (!TryValidatePrimaryCoverage(ticket, out rejection, retireSuperseded: false))
             return false;
 
-        // Seal the fingerprint and the original attempt in one ticket write while
-        // the file is held. Restart must ignore this ticket until the fence clears.
+        // Publish the exact checkpoint and its action association before arming
+        // native entry. A bound action ID with no attempt tick proves no arm.
         rejection = "The original departure admission expired before the checkpoint could be published.";
         if (DateTimeOffset.UtcNow >= expiresAtUtc) return false;
-        BindAttempt(ticket, creation.ActionId, departureTick);
+        ticket.LastAttemptActionId = creation.ActionId;
         Persist(ticket);
         ClearCreation(creation);
         _currentTicket = ticket;
-        _logger.LogInfo("Spherewright persisted the first-evidence checkpoint and its bound departure.");
         rejection = string.Empty;
         return true;
+    }
+
+    internal bool TryArmPublishedFreshDeparture(string checkpointId, string actionId, long gameTick, out string rejection)
+    {
+        var ticket = CurrentTicket;
+        rejection = "Only the exact unarmed published checkpoint can be armed for the original action.";
+        if (ticket is null || ticket.CheckpointId != checkpointId || ticket.LastAttemptActionId != actionId
+            || ticket.VoyagerJourneyId is not null || ticket.LastAttemptStartedAtGameTick.HasValue)
+            return false;
+        return TryMarkAttemptStarted(checkpointId, actionId, gameTick, out rejection);
+    }
+
+    internal bool TryDisarmUnenteredFreshDeparture(string checkpointId, string actionId, out string rejection)
+    {
+        var ticket = _currentTicket;
+        rejection = "The exact published departure arm has changed.";
+        if (ticket is null || ticket.CheckpointId != checkpointId || ticket.LastAttemptActionId != actionId
+            || ticket.VoyagerJourneyId is not null || !IsAttemptInFlight(ticket) || ticket.ReloadPending)
+            return false;
+
+        ticket.LastAttemptStartedAtGameTick = null;
+        return TryPersistLifecycle(ticket, "record that the original fresh departure did not enter native flight", out rejection);
     }
 }
 

@@ -552,34 +552,8 @@ internal sealed partial class NormalGameActionCoordinator
             request.SessionId,
             request.PlanetId,
             request.PlanToken);
-        if (_idempotency.TryGet(
-            request.SessionId,
-            request.IdempotencyKey,
-            fingerprint,
-            out var replay,
-            out var conflict))
-        {
-            var current = replay!;
-            if (_actions.TryGetValue(current.ActionId, out var record))
-            {
-                current = CreateCommitResult(record, true);
-            }
-            else
-            {
-                current = CloneCommitResult(current, true);
-            }
-
-            return GameCallResult<NormalActionCommitResult>.Succeeded(current);
-        }
-
-        if (conflict)
-        {
-            return GameCallResult<NormalActionCommitResult>.Failed(BridgeError.Create(
-                BridgeErrorCodes.IdempotencyConflict,
-                "The idempotency key is already bound to a different normal-game commit.",
-                false,
-                "Reuse it only for the original commit or generate a new UUID for a newly prepared action."));
-        }
+        var replay = ReadNormalCommitReplay(request.SessionId, request.IdempotencyKey, fingerprint);
+        if (replay is not null) return replay;
 
         if (!_plans.TryGet(request.PlanToken, out var prepared, out var expired) || prepared is null)
         {
@@ -1944,53 +1918,8 @@ internal sealed partial class NormalGameActionCoordinator
         if (action.Plan.NativeNavigation is { } nativeNavigation && action.AfterInventory is null
             && (!ReferenceEquals(GameMain.data, nativeNavigation.World) || !ReferenceEquals(GameMain.mainPlayer, nativeNavigation.Player)))
             return result;
-        var after = action.AfterInventory ?? CaptureInventory(GameMain.mainPlayer);
-        foreach (var itemId in action.BeforeInventory.Keys.Concat(after.Keys).Distinct().OrderBy(id => id))
-        {
-            var beforeCount = GetCount(action.BeforeInventory, itemId);
-            var afterCount = GetCount(after, itemId);
-            if (beforeCount == afterCount)
-            {
-                continue;
-            }
-
-            result.ItemDeltas.Add(new ActionItemDelta
-            {
-                ItemId = itemId,
-                Name = LDB.items.Select(itemId)?.name ?? string.Empty,
-                BeforeCount = beforeCount,
-                AfterCount = afterCount,
-                Delta = afterCount - beforeCount,
-            });
-        }
-
+        AppendActionSnapshotInventory(action, result);
         return result;
-    }
-
-    private static NormalActionCommitResult CreateCommitResult(ActionRecord action, bool replay)
-    {
-        return new NormalActionCommitResult
-        {
-            ActionId = action.ActionId,
-            ActionKind = action.ActionKind,
-            IdempotencyKey = action.IdempotencyKey,
-            State = action.State,
-            Accepted = true,
-            IdempotentReplay = replay,
-        };
-    }
-
-    private static NormalActionCommitResult CloneCommitResult(NormalActionCommitResult result, bool replay)
-    {
-        return new NormalActionCommitResult
-        {
-            ActionId = result.ActionId,
-            ActionKind = result.ActionKind,
-            IdempotencyKey = result.IdempotencyKey,
-            State = result.State,
-            Accepted = result.Accepted,
-            IdempotentReplay = replay,
-        };
     }
 
     private static Dictionary<int, int> CaptureInventory(Player player)
@@ -2707,6 +2636,9 @@ internal sealed partial class NormalGameActionCoordinator
         public float FlightOriginalForwardInput { get; set; }
         public DateTimeOffset PreparedExpiresAtUtc { get; set; }
         public PendingFlightCheckpoint? PendingCheckpoint { get; set; }
+        public long? FreshCheckpointGeneration { get; set; }
+        public bool FreshFlightTerminalEvidence { get; set; }
+        public long? FlightControlStartedAtGameTick { get; set; }
         public string? FlightCheckpointId { get; set; }
         public string? FlightCheckpointReloadToken { get; set; }
         public long? FlightCheckpointGameTick { get; set; }

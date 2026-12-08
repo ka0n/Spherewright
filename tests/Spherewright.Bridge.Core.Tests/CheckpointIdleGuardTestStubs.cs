@@ -62,7 +62,6 @@ internal sealed partial class NormalGameActionCoordinator
         internal Action<int, int, int> Handler => OnGameLogicFrame;
         private void OnGameLogicFrame(int task, int ordinal, int count) => throw new InvalidOperationException("Native is not invoked by this fixture");
     }
-    private readonly NativeIdleTestActions _actions = new();
     internal void ResetIdleNativeShellForTest() { _voyagerRemoteIdleOwner = null; _voyagerRemoteIdleScene = null; }
     internal CheckpointNativeObservation NativeIdleObservation { get; set; } = new();
     internal void RunNativeIdleGuardForTest()
@@ -158,7 +157,6 @@ internal sealed partial class NormalGameActionCoordinator
         captureFacts?.Invoke(f);
         return VoyagerRemoteIdleAdmissionPolicy.Evaluate(f, "energy_and_journey");
     }
-    private sealed class NativeIdleTestActions { internal List<ActionRecord> ActiveValues { get; } = new(); }
     private sealed class VoyagerNativeBinding
     {
         internal VoyagerNativeBinding(PausedSaveTestWorld world, FlightStartTestPlayer player)

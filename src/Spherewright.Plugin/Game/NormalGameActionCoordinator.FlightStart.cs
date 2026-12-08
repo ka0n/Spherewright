@@ -115,7 +115,7 @@ internal sealed partial class NormalGameActionCoordinator
         EnterAdmittedInterplanetaryFlightOnMainThread(action);
     }
 
-    private void EnterAdmittedInterplanetaryFlightOnMainThread(ActionRecord action)
+    private void EnterAdmittedInterplanetaryFlightOnMainThread(ActionRecord action, DateTimeOffset? freshDepartureDeadline = null)
     {
         var player = GameMain.mainPlayer;
         action.FlightBestDistance = action.Plan.EstimatedDistance;
@@ -135,6 +135,11 @@ internal sealed partial class NormalGameActionCoordinator
                 return;
             }
             action.VoyagerNativeLaunchStarted = true;
+        }
+        if (freshDepartureDeadline is { } deadline)
+        {
+            if (!TryArmFreshDepartureOnMainThread(action, deadline)) return;
+            action.FlightControlStartedAtGameTick = GameMain.gameTick;
         }
         var departingFromGas = action.Plan.GasAtmosphereMode == InterplanetaryGasFlightModes.Departure;
         if (!departingFromGas)

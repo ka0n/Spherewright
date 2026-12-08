@@ -63,7 +63,7 @@ internal sealed partial class NormalGameActionCoordinator
             Terminal = terminal,
             Message = "original result"
         };
-        _actions.ActiveValues.Add(result);
+        _actions.Add(result.ActionId, result);
         return result;
     }
 }

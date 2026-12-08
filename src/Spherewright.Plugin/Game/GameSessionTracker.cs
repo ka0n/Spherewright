@@ -1037,6 +1037,10 @@ internal sealed partial class GameSessionTracker : IDisposable
         _flightCheckpointLeaseAcquiredAtUtc = default;
     }
 
+    internal bool MatchesFreshFlightEvidenceSession(string sessionId, long? generation) =>
+        IsCurrentSessionOwned && _sessionId == sessionId && generation == _checkpointVerificationGeneration
+        && ReferenceEquals(GameMain.data, _observedData);
+
     public void MarkCurrentSessionFlightCheckpoint(FlightCheckpointTicket ticket, bool afterActionStart = false)
     {
         if (ticket is null

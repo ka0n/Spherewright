@@ -18,9 +18,22 @@ internal static partial class GameMain
 }
 
 internal sealed partial class FlightStartTestPlanet { internal int id; internal object? factory; }
-internal sealed partial class FlightStartTestPlayer { internal FlightStartTestController controller = new(); }
+internal sealed partial class FlightStartTestPlayer
+{
+    internal FlightStartTestController controller = new();
+    internal TestPackage? package = new();
+}
 internal sealed partial class FlightStartTestController { internal FlightStartTestBuild actionBuild = new(); }
-internal sealed class FlightStartTestBuild { internal EBlueprintMode blueprintMode; }
+internal sealed class FlightStartTestBuild
+{
+    private EBlueprintMode _blueprintMode;
+    internal Action? BeforeBlueprintModeChange;
+    internal EBlueprintMode blueprintMode
+    {
+        get => _blueprintMode;
+        set { BeforeBlueprintModeChange?.Invoke(); _blueprintMode = value; }
+    }
+}
 internal enum EBlueprintMode { None, Build }
 
 internal static partial class GameSave
@@ -39,6 +52,9 @@ internal sealed partial class GameSessionTracker
     internal string? FlightStartCheckpointId;
     internal bool FlightStartLoadedFromCheckpoint;
     internal Action<FlightCheckpointTicket>? AfterFlightStartCheckpointMarked;
+
+    internal bool MatchesFreshFlightEvidenceSession(string sessionId, long? generation) =>
+        IsCurrentSessionOwned && Snapshot.SessionId == sessionId && generation == CheckpointVerificationGeneration;
 
     internal void MarkCurrentSessionFlightCheckpoint(FlightCheckpointTicket ticket, bool afterActionStart = false)
     {
@@ -75,16 +91,23 @@ internal sealed partial class NormalGameActionCoordinator
     internal NormalGameActionCoordinator(FlightCheckpointStore store, GameSessionTracker sessions)
     { _flightCheckpoints = store; _sessions = sessions; }
     internal void StartVoyagerForTest(ActionRecord action) => StartVoyagerFlightOnMainThread(action);
-    private readonly IdempotencyCache<ActionRecord> _flightStartReplay = new(8, TimeSpan.FromMinutes(1));
+    private readonly IdempotencyCache<NormalActionCommitResult> _idempotency = new(8, TimeSpan.FromMinutes(1));
+    private readonly BoundedActionHistory<ActionRecord> _actions = new(8, TimeSpan.FromMinutes(1), action => action.Terminal, action => action.OriginalOutcomeMessage is not null);
     internal Func<BridgeError?>? RevalidateDepartureForTest;
     internal ActionRecord StartSameStarForTest(ActionRecord action)
     {
-        if (_flightStartReplay.TryGet(action.SessionId, action.IdempotencyKey, "flight-start", out var replay, out _))
-            return replay!;
+        if (ReadNormalCommitReplay(action.SessionId, action.IdempotencyKey, "flight-start") is { Value: { } replay })
+        {
+            AssertReplayForTest(replay);
+            return _actions.TryGetValue(replay.ActionId, out var original) ? original!
+                : throw new InvalidOperationException("The original synthetic action is unavailable.");
+        }
         if (_flightCheckpoints.HasPendingCreation)
             throw new InvalidOperationException(FlightCheckpointStore.PendingCreationBlockerMessage);
-        if (!_flightStartReplay.TryAdd(action.SessionId, action.IdempotencyKey, "flight-start", action))
+        action.StartedAtGameTick = GameMain.gameTick;
+        if (!_idempotency.TryAdd(action.SessionId, action.IdempotencyKey, "flight-start", CreateCommitResult(action, false)))
             throw new InvalidOperationException("Synthetic idempotency registration failed.");
+        _actions.Add(action.ActionId, action);
         StartInterplanetaryFlightOnMainThread(action);
         _sessions.Snapshot.Revision++;
         return action;
@@ -101,24 +124,46 @@ internal sealed partial class NormalGameActionCoordinator
         try { CompleteFreshFlightCheckpointOnMainThread(action, pending); }
         finally { _sessions.Snapshot.WriteBlockers.RemoveAt(_sessions.Snapshot.WriteBlockers.Count - 1); }
     }
-    internal static void CancelDepartureForTest(ActionRecord action)
+    private static void AssertReplayForTest(NormalActionCommitResult replay)
+    {
+        if (!replay.IdempotentReplay || !replay.Accepted)
+            throw new InvalidOperationException("The production replay result did not retain the original accepted action.");
+    }
+
+    internal ActionResultSnapshot SnapshotDepartureForTest(ActionRecord action)
+    {
+        var result = new ActionResultSnapshot
+        {
+            ActionId = action.ActionId, State = action.State, CompletedAtGameTick = action.CompletedAtGameTick,
+            Message = action.Message, Terminal = action.Terminal, RecoveryRequired = action.RecoveryRequired,
+        };
+        AppendActionSnapshotInventory(action, result);
+        return result;
+    }
+
+    internal static (bool Launch, bool Flight) WatchdogsForTest(ActionRecord action, long tick) =>
+        (FlightLaunchTimedOut(action, tick), FlightTimedOut(action, tick));
+
+    internal void CancelDepartureForTest(ActionRecord action)
     {
         if (action.PendingCheckpoint is { } pending)
             CancelFreshFlightCheckpoint(action, pending, "Synthetic game lifecycle cancellation.");
     }
-    internal static void ExpireDepartureForTest(ActionRecord action)
+    internal static void SetDepartureDeadlineForTest(ActionRecord action, DateTimeOffset deadline)
     {
         var pending = action.PendingCheckpoint!;
-        action.PendingCheckpoint = new PendingFlightCheckpoint(pending.Creation, pending.Request, DateTimeOffset.MinValue);
+        action.PendingCheckpoint = new PendingFlightCheckpoint(pending.Creation, pending.Request, deadline);
     }
     private BridgeError? RevalidateInterplanetaryFlightPlanOnMainThread(NormalActionPlanPayload plan) =>
         RevalidateDepartureForTest?.Invoke();
-    private void RecordActionStartOutcomeUnknownOnMainThread(ActionRecord action, Exception exception)
-    {
-        action.State = NormalActionStates.OutcomeUnknown;
-        action.Terminal = true;
-        action.OriginalOutcomeMessage = exception.GetType().Name;
-    }
+    private static Dictionary<int, int> CaptureInventory(FlightStartTestPlayer player) =>
+        player.package?.grids.Where(grid => grid.itemId > 0 && grid.count > 0)
+            .GroupBy(grid => grid.itemId).ToDictionary(group => group.Key, group => group.Sum(grid => grid.count))
+        ?? new Dictionary<int, int>();
+
+    private static int GetCount(Dictionary<int, int> inventory, int itemId) =>
+        inventory.TryGetValue(itemId, out var count) ? count : 0;
+
     internal void LaunchBoundForTest(ActionRecord action) => LaunchInterplanetaryFlightFromBoundCheckpointOnMainThread(action);
     private void InitializeVoyagerFlightNavigationOnMainThread(ActionRecord action) => action.VoyagerPhase = "checkpoint";
     private void CaptureVoyagerReadback(ActionRecord action) { }
@@ -135,6 +180,14 @@ internal sealed partial class NormalGameActionCoordinator
         internal DateTimeOffset PreparedExpiresAtUtc = DateTimeOffset.UtcNow.AddSeconds(25);
         internal PendingFlightCheckpoint? PendingCheckpoint;
         internal string? OriginalOutcomeMessage;
+        internal long StartedAtGameTick;
+        internal long? CompletedAtGameTick;
+        internal long? FreshCheckpointGeneration;
+        internal bool FreshFlightTerminalEvidence;
+        internal long? FlightControlStartedAtGameTick;
+        internal bool RecoveryRequired;
+        internal Dictionary<int, int> BeforeInventory = new();
+        internal Dictionary<int, int>? AfterInventory;
         internal string SessionId = string.Empty;
         internal int PlanetId;
         internal string State = NormalActionStates.Executing;
@@ -161,6 +214,7 @@ internal sealed partial class NormalGameActionCoordinator
         internal int PlanetId;
         internal int DestinationPlanetId;
         internal double EstimatedDistance = 1_000_000d;
+        internal long EstimatedTicks = 10_000;
         internal string PlayerStateHash = "synthetic-player";
         internal string StarSystemStateHash = "synthetic-catalogue";
         internal string? GasAtmosphereMode;

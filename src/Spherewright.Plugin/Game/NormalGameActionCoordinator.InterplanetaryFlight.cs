@@ -9,8 +9,6 @@ namespace Spherewright.Plugin.Game;
 
 internal sealed partial class NormalGameActionCoordinator
 {
-    private const long FlightLaunchTimeoutTicks = 3600;
-    private const long MinimumFlightTimeoutTicks = 216000;
     private const long MinimumFlightProgressStallTicks = 18000;
     private const long FlightLandingStableTicks = 600;
     private const long FlightLandingTimeoutTicks = 7200;
@@ -462,8 +460,7 @@ internal sealed partial class NormalGameActionCoordinator
 
         if (action.Plan.VoyagerBudget is not null) return;
 
-        var timeout = Math.Max(MinimumFlightTimeoutTicks, action.Plan.EstimatedTicks * 6L);
-        if (GameMain.gameTick > action.StartedAtGameTick + timeout)
+        if (FlightTimedOut(action, GameMain.gameTick))
         {
             action.Stalled = true;
             Fail(action, $"Native sail exceeded its bounded timeout at {surfaceDistance:F0} m from planet {destination.id}; the bound checkpoint must be reloaded before another attempt.");
@@ -492,7 +489,7 @@ internal sealed partial class NormalGameActionCoordinator
                 return;
             }
 
-            if (GameMain.gameTick > action.StartedAtGameTick + FlightLaunchTimeoutTicks)
+            if (FlightLaunchTimedOut(action, GameMain.gameTick))
             {
                 Fail(action, "DSP did not enter native flight mode within the bounded launch window; the bound pre-flight checkpoint remains reusable.");
                 return;
@@ -513,7 +510,7 @@ internal sealed partial class NormalGameActionCoordinator
             }
             else
             {
-                if (GameMain.gameTick > action.StartedAtGameTick + FlightLaunchTimeoutTicks)
+                if (FlightLaunchTimedOut(action, GameMain.gameTick))
                 {
                     Fail(action, "DSP did not enter native sail mode within the bounded launch window; the bound pre-flight checkpoint remains reusable.");
                     return;

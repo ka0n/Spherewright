@@ -14,6 +14,7 @@ internal sealed partial class NormalGameActionCoordinator
     {
         var session = _sessions.CaptureOnMainThread();
         if (!OwnedWorldVersionCompatibilityPolicy.IsResearchedTarget(session.GameVersion)) return false;
+        action.FreshCheckpointGeneration = _sessions.CheckpointVerificationGeneration;
         if (!session.GameLoaded || !session.OwnedBySpherewright || session.SessionId != action.SessionId
             || string.IsNullOrWhiteSpace(session.SaveName) || session.LocalPlanetId != action.PlanetId
             || session.PeacefulMode != PeacefulModeStates.ConfirmedPeaceful || !session.WritesAllowed)
@@ -22,25 +23,38 @@ internal sealed partial class NormalGameActionCoordinator
             return true;
         }
 
-        var ticket = _flightCheckpoints.CreateDraft(session.SaveName!, action.SessionId, session.Revision,
-            action.PlanetId, action.Plan.DestinationPlanetId, action.Plan.PlayerStateHash, action.Plan.StarSystemStateHash);
-        var destination = Path.GetFullPath(GameSave.SavePath(ticket.CheckpointSaveName));
-        var worker = _flightCheckpoints.GetCheckpointVerifier(Path.GetDirectoryName(destination)!, out var rootChanged);
-        if (rootChanged)
+        FlightCheckpointTicket ticket;
+        string destination;
+        LargeSaveVerificationWorker.CheckpointAdmission? reserved;
+        try
         {
-            FinishFreshFlightCheckpoint(action, "The save root changed; reinitialize the checkpoint coordinator.");
-            return true;
+            ticket = _flightCheckpoints.CreateDraft(session.SaveName!, action.SessionId, session.Revision,
+                action.PlanetId, action.Plan.DestinationPlanetId, action.Plan.PlayerStateHash, action.Plan.StarSystemStateHash);
+            destination = Path.GetFullPath(GameSave.SavePath(ticket.CheckpointSaveName));
+            var worker = _flightCheckpoints.GetCheckpointVerifier(Path.GetDirectoryName(destination)!, out var rootChanged);
+            if (rootChanged)
+            {
+                FinishFreshFlightCheckpoint(action, "The save root changed; reinitialize the checkpoint coordinator.");
+                return true;
+            }
+            if (worker is null) return false;
+            if (Path.GetFileName(destination) != ticket.CheckpointSaveName + ".dsv"
+                || ticket.GameVersion != session.GameVersion || DateTimeOffset.UtcNow >= action.PreparedExpiresAtUtc)
+            {
+                FinishFreshFlightCheckpoint(action, "The exact checkpoint destination, version or plan lifetime changed.");
+                return true;
+            }
+
+            ticket.SavedGameTick = GameMain.gameTick;
+            reserved = worker.TryReserveCheckpoint(destination, ticket.OwnedSaveName, ticket.SavedGameTick);
         }
-        if (worker is null) return false;
-        if (Path.GetFileName(destination) != ticket.CheckpointSaveName + ".dsv"
-            || ticket.GameVersion != session.GameVersion || DateTimeOffset.UtcNow >= action.PreparedExpiresAtUtc)
+        catch (Exception exception)
         {
-            FinishFreshFlightCheckpoint(action, "The exact checkpoint destination, version or plan lifetime changed.");
+            FinishFreshFlightCheckpoint(action, $"The original checkpoint could not be admitted before save ({exception.GetType().Name}).");
             return true;
         }
 
-        ticket.SavedGameTick = GameMain.gameTick;
-        using var admission = worker.TryReserveCheckpoint(destination, ticket.OwnedSaveName, ticket.SavedGameTick);
+        using var admission = reserved;
         if (admission is null)
         {
             FinishFreshFlightCheckpoint(action, "The shared checkpoint verifier is busy. No save was attempted.");
@@ -166,7 +180,7 @@ internal sealed partial class NormalGameActionCoordinator
 
             try
             {
-                if (!_flightCheckpoints.TryPersistFreshDeparture(creation, lease, GameMain.gameTick, pending.ExpiresAtUtc, out var persistenceRejection))
+                if (!_flightCheckpoints.TryPublishFreshCheckpoint(creation, lease, pending.ExpiresAtUtc, out var persistenceRejection))
                 {
                     FinishRejectedVerifiedCreation(action, creation, lease, persistenceRejection);
                     return;
@@ -180,6 +194,7 @@ internal sealed partial class NormalGameActionCoordinator
                 return;
             }
 
+            BindFlightCheckpoint(action, ticket);
             try
             {
                 _sessions.MarkCurrentSessionFlightCheckpoint(ticket, afterActionStart: true);
@@ -188,12 +203,14 @@ internal sealed partial class NormalGameActionCoordinator
                     FinishFreshFlightCheckpoint(action, "The original departure admission expired after checkpoint persistence.");
                     return;
                 }
-                BindFlightCheckpoint(action, ticket);
-                EnterAdmittedInterplanetaryFlightOnMainThread(action);
+                EnterAdmittedInterplanetaryFlightOnMainThread(action, pending.ExpiresAtUtc);
             }
             catch (Exception exception)
             {
-                RecordActionStartOutcomeUnknownOnMainThread(action, exception);
+                var possibleDeparture = action.FlightControlStartedAtGameTick.HasValue;
+                FinishFreshFlightCheckpoint(action, $"The published checkpoint remains bound after {exception.GetType().Name}.",
+                    uncertain: possibleDeparture, possibleDeparture: possibleDeparture);
+                if (possibleDeparture) QuarantineOriginalFreshFlight(action);
             }
         }
     }
@@ -242,23 +259,84 @@ internal sealed partial class NormalGameActionCoordinator
         FinishFreshFlightCheckpoint(action, rejection);
     }
 
-    private static void CancelFreshFlightCheckpoint(ActionRecord action, PendingFlightCheckpoint pending, string reason)
+    private bool TryArmFreshDepartureOnMainThread(ActionRecord action, DateTimeOffset deadline)
     {
-        action.PendingCheckpoint = null;
-        pending.Request.Dispose();
-        _ = pending.Request.Completion.ContinueWith(faulted => { _ = faulted.Exception; },
-            CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
-            TaskScheduler.Default);
-        FinishFreshFlightCheckpoint(action, reason);
+        if (DateTimeOffset.UtcNow >= deadline)
+        {
+            FinishFreshFlightCheckpoint(action, "The original departure admission expired before arming.");
+            return false;
+        }
+
+        string rejection;
+        try
+        {
+            if (!_flightCheckpoints.TryArmPublishedFreshDeparture(action.FlightCheckpointId!, action.ActionId, GameMain.gameTick, out rejection))
+                return FinishUncertainDepartureArm(action, rejection);
+            if (DateTimeOffset.UtcNow < deadline) return true;
+            if (!_flightCheckpoints.TryDisarmUnenteredFreshDeparture(action.FlightCheckpointId!, action.ActionId, out rejection))
+                return FinishUncertainDepartureArm(action, rejection);
+        }
+        catch (Exception exception)
+        {
+            return FinishUncertainDepartureArm(action, exception.GetType().Name);
+        }
+
+        FinishFreshFlightCheckpoint(action, "The original departure admission expired after arming. Its unentered arm was cleared.");
+        return false;
     }
 
-    private static void FinishFreshFlightCheckpoint(ActionRecord action, string reason, bool uncertain = false)
+    private bool FinishUncertainDepartureArm(ActionRecord action, string reason)
+    {
+        FinishFreshFlightCheckpoint(action, "The durable departure arm could not be reconciled. " + reason, uncertain: true);
+        QuarantineOriginalFreshFlight(action);
+        return false;
+    }
+
+    private void QuarantineOriginalFreshFlight(ActionRecord action)
+    {
+        if (_sessions.MatchesFreshFlightEvidenceSession(action.SessionId, action.FreshCheckpointGeneration))
+            _sessions.QuarantineWritesOnMainThread(action.ActionId, action.Message!);
+    }
+
+    private void CancelFreshFlightCheckpoint(ActionRecord action, PendingFlightCheckpoint pending, string reason)
+    {
+        action.PendingCheckpoint = null;
+        using var request = pending.Request;
+        using var lease = request.Take(_ => true);
+        if (lease is not null)
+        {
+            FinishRejectedVerifiedCreation(action, pending.Creation, lease, reason);
+            return;
+        }
+
+        _ = request.Completion.ContinueWith(faulted => { _ = faulted.Exception; },
+            CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+        FinishFreshFlightCheckpoint(action, reason + " No live proof remained to retire the unpublished save.");
+    }
+
+    private void FinishFreshFlightCheckpoint(ActionRecord action, string reason, bool uncertain = false, bool possibleDeparture = false)
     {
         action.State = uncertain ? NormalActionStates.OutcomeUnknown : NormalActionStates.ActionFailed;
         action.Terminal = true;
-        action.Message = "Native departure was not started. " + reason;
+        action.RecoveryRequired = false;
+        action.FreshFlightTerminalEvidence = true;
+        if (_sessions.MatchesFreshFlightEvidenceSession(action.SessionId, action.FreshCheckpointGeneration))
+        {
+            action.CompletedAtGameTick = GameMain.gameTick;
+            if (GameMain.mainPlayer?.package?.grids is not null)
+                action.AfterInventory = CaptureInventory(GameMain.mainPlayer);
+        }
+
+        var departure = possibleDeparture ? "Native departure may have started. " : "Native departure was not started. ";
+        action.Message = departure + reason;
+        if (action.AfterInventory is null)
+            action.Message += " Terminal inventory was unavailable for the original session.";
         if (uncertain) action.OriginalOutcomeMessage = action.Message;
     }
+
+    private Dictionary<int, int>? ReadActionSnapshotInventory(ActionRecord action) =>
+        action.AfterInventory ?? (action.FreshFlightTerminalEvidence ? null : CaptureInventory(GameMain.mainPlayer));
 
     internal sealed class PendingFlightCheckpoint
     {

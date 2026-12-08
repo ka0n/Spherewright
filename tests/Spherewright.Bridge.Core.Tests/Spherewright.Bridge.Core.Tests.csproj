@@ -43,6 +43,8 @@
     <Compile Include="..\..\src\Spherewright.Plugin\Game\NativeLoadCompletionSubscription.cs" Link="PluginGame\NativeLoadCompletionSubscription.cs" />
     <Compile Include="..\..\src\Spherewright.Plugin\Game\FlightCheckpointReloadCoordinator.cs" Link="PluginGame\FlightCheckpointReloadCoordinator.cs" />
     <Compile Include="..\..\src\Spherewright.Plugin\Game\NormalGameActionCoordinator.FlightStart.cs" Link="PluginGame\NormalGameActionCoordinator.FlightStart.cs" />
+    <Compile Include="..\..\src\Spherewright.Plugin\Game\NormalGameActionCoordinator.FlightTiming.cs" Link="PluginGame\NormalGameActionCoordinator.FlightTiming.cs" />
+    <Compile Include="..\..\src\Spherewright.Plugin\Game\NormalGameActionCoordinator.CommitResults.cs" Link="PluginGame\NormalGameActionCoordinator.CommitResults.cs" />
     <Compile Include="..\..\src\Spherewright.Plugin\Game\NormalGameActionCoordinator.FreshFlightCheckpoint.cs" Link="PluginGame\NormalGameActionCoordinator.FreshFlightCheckpoint.cs" />
     <Compile Include="..\..\src\Spherewright.Plugin\Game\NormalGameActionCoordinator.VoyagerRemoteIdleGuard.cs" Link="PluginGame\NormalGameActionCoordinator.VoyagerRemoteIdleGuard.cs" />
     <Compile Include="..\..\src\Spherewright.Plugin\Game\NormalGameActionCoordinator.FailedLandingAdmission.cs" Link="PluginGame\NormalGameActionCoordinator.FailedLandingAdmission.cs" />

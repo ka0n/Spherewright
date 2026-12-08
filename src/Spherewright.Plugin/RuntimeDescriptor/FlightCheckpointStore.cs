@@ -438,7 +438,10 @@ internal sealed partial class FlightCheckpointStore
         string.Equals(
             EffectiveLifecycle(ticket),
             FlightCheckpointLifecycleStates.Active,
-            StringComparison.Ordinal);
+            StringComparison.Ordinal)
+        // Historical active tickets can lack an action binding. A newly
+        // published, bound ticket gains an attempt tick only at entry intent.
+        && (string.IsNullOrEmpty(ticket.LastAttemptActionId) || ticket.LastAttemptStartedAtGameTick.HasValue);
 
     private static bool IsSuccessfulOrRetired(FlightCheckpointTicket ticket)
     {
