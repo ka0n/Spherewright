@@ -1,6 +1,7 @@
 using System.Text;
 using BepInEx.Logging;
 using Spherewright.Bridge.Core.Safety;
+using Spherewright.Contracts.Actions;
 using Spherewright.Contracts.Errors;
 using Spherewright.Contracts.Journals;
 using Spherewright.Contracts.Sessions;
@@ -631,38 +632,162 @@ public sealed partial class OwnedWorldAutosaveCoordinatorIntegrationTests
     }
 
     [Theory]
-    [InlineData(true, false)]
-    [InlineData(false, false)]
-    [InlineData(true, true)]
-    public void RestartedCreationFenceAllowsOnlyTheExactProtectedPrimaryAndKeepsDisclosure(
-        bool sameIdentity, bool fixedAutosave)
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CreationFenceRejectsDefaultWithoutConsumingTheCredentialOrDispatching(bool preparedBeforeFence)
     {
-        using var fixture = new Fixture(ActiveMode);
-        var checkpoints = new FlightCheckpointStore("synthetic-bridge", Version, new ManualLogSource(), fixture.Handoff);
-        var ticket = checkpoints.CreateDraft(sameIdentity ? Identity : "different-synthetic-world",
-            "source-session", 1, 104, 201, "player", "star");
+        using var f = new Fixture(ActiveMode);
+        var request = new PrepareOwnedWorldResumeRequest { ResumeToken = f.Token };
+        var runtimeTicket = File.ReadAllBytes(f.TicketReplicaPath(false));
+        var handoffTicket = File.ReadAllBytes(f.TicketReplicaPath(true));
+        var dispatches = DSPGame.DispatchCalls;
+        PreparedOwnedWorldResumePlan? plan = null;
+        if (preparedBeforeFence)
+        {
+            var prepared = f.Coordinator.PrepareOnMainThread(request);
+            Assert.True(prepared.Success, prepared.Error?.Message);
+            plan = prepared.Value!;
+            Assert.True(plan.CommitAllowedNow);
+        }
+
+        var restarted = InstallCreationFence(f, Identity);
+        var refused = plan is null
+            ? f.Coordinator.PrepareOnMainThread(request).Error
+            : f.Coordinator.CommitOnMainThread(new()
+            {
+                PlanToken = plan.PlanToken, IdempotencyKey = Guid.NewGuid().ToString("D"),
+            }).Error;
+        Assert.NotNull(refused);
+        Assert.Equal(BridgeErrorCodes.ServerBusy, refused.Code);
+        Assert.Contains("requires a primary resave", refused.Message);
+        Assert.Contains(OwnedWorldResumeModes.OpenSavedPrimary, refused.Recovery);
+        Assert.Equal(dispatches, DSPGame.DispatchCalls);
+        Assert.Equal(0, DSPGame.LoadCalls);
+        Assert.Equal(runtimeTicket, File.ReadAllBytes(f.TicketReplicaPath(false)));
+        Assert.Equal(handoffTicket, File.ReadAllBytes(f.TicketReplicaPath(true)));
+        Assert.True(f.Store.TryGetActiveTicket(f.Token, out _, out _));
+        Assert.True(restarted.HasPendingCreation);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void FencedSavedPrimaryRequiresExactIdentityAndCompletesPausedWithTheWriteFenceIntact(bool sameIdentity)
+    {
+        using var f = new Fixture(OwnedWorldResumeModes.OpenSavedPrimary);
+        Assert.True(f.Store.TryGetSavedWorldOpenProvenance(f.Token, out var original, out _, out _));
+        var restarted = InstallCreationFence(f, sameIdentity ? Identity : "different-synthetic-world");
+        var marker = File.ReadAllBytes(f.CreationMarkerPath);
+        var primary = File.ReadAllBytes(f.PrimaryPath);
+        var dispatches = DSPGame.DispatchCalls;
+        var saves = GameSave.FlightStartSaveCalls;
+        var plan = f.Coordinator.PrepareOnMainThread(OpenRequest(f)).Value!;
+        Assert.Contains(plan.CommitBlockers, blocker => blocker.Code == BridgeErrorCodes.UserConfirmationRequired);
+        Assert.Equal(!sameIdentity, plan.CommitBlockers.Any(blocker => blocker.Code == BridgeErrorCodes.ServerBusy));
+
+        if (sameIdentity)
+        {
+            var unconfirmed = f.Coordinator.CommitOnMainThread(new()
+            {
+                PlanToken = plan.PlanToken, IdempotencyKey = Guid.NewGuid().ToString("D"), ConfirmationDigest = plan.ConfirmationDigest,
+            });
+            Assert.Equal(BridgeErrorCodes.UserConfirmationRequired, unconfirmed.Error!.Code);
+            Assert.Equal(dispatches, DSPGame.DispatchCalls);
+            Assert.True(f.Store.TryGetSavedWorldOpenProvenance(f.Token, out _, out _, out _));
+            plan = f.Coordinator.PrepareOnMainThread(OpenRequest(f)).Value!;
+        }
+
+        var result = f.Coordinator.CommitOnMainThread(f.Confirmed(plan));
+        if (sameIdentity)
+        {
+            Assert.True(result.Success, result.Error?.Message);
+            Assert.Equal(Identity, DSPGame.LoadedName);
+            var actionId = result.Value!.ActionId;
+            Assert.True(f.Coordinator.TryGetActionResultOnMainThread(actionId, out var waiting));
+            Assert.False(waiting!.Terminal);
+            CompleteOpenSubstitute(f, actionId, original!.GameplayJournalCheckpoint!);
+            Assert.True(f.Coordinator.TryGetActionResultOnMainThread(actionId, out var terminal));
+            Assert.True(terminal!.Terminal && terminal.Succeeded);
+            Assert.Equal(NormalActionStates.Completed, terminal.State);
+            Assert.Contains("opened paused", terminal.Message);
+            Assert.True(f.Store.TryGetSavedWorldOpenProvenance(f.Store.CurrentResumeToken!, out var opened, out _, out _));
+            Assert.True(opened!.SavedWorldOpenOnly);
+        }
+        else
+        {
+            Assert.Equal(BridgeErrorCodes.ServerBusy, result.Error!.Code);
+            Assert.True(f.Store.TryGetSavedWorldOpenProvenance(f.Token, out _, out _, out _));
+        }
+
+        Assert.Equal(dispatches + (sameIdentity ? 1 : 0), DSPGame.DispatchCalls);
+        Assert.Equal(sameIdentity ? 1 : 0, DSPGame.LoadCalls);
+        Assert.True(restarted.HasPendingCreation);
+        Assert.Null(restarted.CurrentTicket);
+        Assert.Equal(marker, File.ReadAllBytes(f.CreationMarkerPath));
+        Assert.False(f.Sessions.TrySaveOwnedWorldNowOnMainThread(out var saveBlocker));
+        Assert.Equal(FlightCheckpointStore.PendingCreationBlockerMessage, saveBlocker);
+        Assert.Equal(primary, File.ReadAllBytes(f.PrimaryPath));
+        Assert.Equal(saves, GameSave.FlightStartSaveCalls);
+    }
+
+    [Fact]
+    public void MatchingCreationFenceStillBlocksFixedAutosave()
+    {
+        using var f = new Fixture(ActiveMode);
+        var restarted = InstallCreationFence(f, Identity);
+        var plan = f.Prepare();
+        Assert.Contains(plan.CommitBlockers, blocker => blocker.Code == BridgeErrorCodes.ServerBusy);
+        Assert.Equal(BridgeErrorCodes.ServerBusy, f.Coordinator.CommitOnMainThread(f.Confirmed(plan)).Error!.Code);
+        Assert.True(f.HasActiveProvenance());
+        Assert.Equal(0, DSPGame.LoadCalls);
+        Assert.True(restarted.HasPendingCreation);
+    }
+
+    [Fact]
+    public void UnfencedDefaultCompletesOnlyAfterThePrimaryResaveCoversTheLoad()
+    {
+        using var f = new Fixture(ActiveMode);
+        var prepared = f.Coordinator.PrepareOnMainThread(new() { ResumeToken = f.Token });
+        Assert.True(prepared.Success, prepared.Error?.Message);
+        Assert.True(prepared.Value!.CommitAllowedNow);
+        var committed = f.Coordinator.CommitOnMainThread(new()
+        {
+            PlanToken = prepared.Value.PlanToken, IdempotencyKey = Guid.NewGuid().ToString("D"),
+        });
+        Assert.True(committed.Success, committed.Error?.Message);
+        Assert.Equal(Identity, DSPGame.LoadedName);
+        Assert.Equal(OwnedWorldResumeSourceKind.OwnedPrimary, f.Sessions.ResumeSource);
+        var session = f.Sessions.Snapshot;
+        session.OwnedBySpherewright = true;
+        session.SessionId = "synthetic-resumed-session";
+        session.LocalPlanetId = 104;
+        session.GameTick = SavedTick + 30;
+        session.OwnedSaveState = OwnedSaveStates.WaitingToSave;
+        var actionId = committed.Value!.ActionId;
+        Assert.True(f.Coordinator.TryGetActionResultOnMainThread(actionId, out var waiting));
+        Assert.False(waiting!.Terminal);
+        Assert.Contains("waiting", waiting.Message);
+        session.OwnedSaveState = OwnedSaveStates.Saved;
+        session.LastOwnedSaveGameTick = SavedTick - 1;
+        Assert.True(f.Coordinator.TryGetActionResultOnMainThread(actionId, out var staleSave));
+        Assert.False(staleSave!.Terminal);
+        session.LastOwnedSaveGameTick = session.GameTick;
+        Assert.True(f.Coordinator.TryGetActionResultOnMainThread(actionId, out var completed));
+        Assert.True(completed!.Terminal && completed.Succeeded);
+        Assert.Equal(NormalActionStates.Completed, completed.State);
+        Assert.Equal(1, DSPGame.LoadCalls);
+    }
+
+    private static FlightCheckpointStore InstallCreationFence(Fixture f, string identity)
+    {
+        var checkpoints = new FlightCheckpointStore("synthetic-bridge", Version, new ManualLogSource(), f.Handoff);
+        var ticket = checkpoints.CreateDraft(identity, "source-session", 1, 104, 201, "player", "star");
         ticket.SavedGameTick = SavedTick + 1;
         checkpoints.BeginCreation(new FlightCheckpointCreation(ticket, GameSave.SavePath(ticket.CheckpointSaveName),
             Guid.NewGuid().ToString("D"), Guid.NewGuid().ToString("D"), 1));
-        var restarted = new FlightCheckpointStore("synthetic-bridge", Version, new ManualLogSource(), fixture.Handoff);
-        fixture.Sessions.RemoteResumeCheckpoints = restarted;
-        var request = fixedAutosave ? fixture.Request() : new PrepareOwnedWorldResumeRequest { ResumeToken = fixture.Token };
-        var prepared = fixture.Coordinator.PrepareOnMainThread(request);
-        Assert.True(prepared.Success, prepared.Error?.Message);
-        var plan = prepared.Value!;
-        var allowed = sameIdentity && !fixedAutosave;
-        Assert.Equal(allowed, plan.CommitAllowedNow);
-        Assert.Equal(!allowed, plan.CommitBlockers.Any(blocker => blocker.Code == BridgeErrorCodes.ServerBusy));
-        var commit = fixedAutosave ? fixture.Confirmed(plan) : new CommitOwnedWorldResumeRequest
-        {
-            PlanToken = plan.PlanToken, IdempotencyKey = Guid.NewGuid().ToString("D"),
-        };
-        var result = fixture.Coordinator.CommitOnMainThread(commit);
-        Assert.Equal(allowed, result.Success);
-        if (!allowed) Assert.Equal(BridgeErrorCodes.ServerBusy, result.Error!.Code);
-        Assert.Equal(allowed ? 1 : 0, DSPGame.LoadCalls);
-        Assert.True(restarted.HasPendingCreation);
-        Assert.Null(restarted.CurrentTicket);
+        var restarted = new FlightCheckpointStore("synthetic-bridge", Version, new ManualLogSource(), f.Handoff);
+        f.Sessions.RemoteResumeCheckpoints = restarted;
+        return restarted;
     }
 
     private sealed class Fixture : IDisposable
@@ -670,6 +795,7 @@ public sealed partial class OwnedWorldAutosaveCoordinatorIntegrationTests
         private readonly string _root = Path.Combine(Path.GetTempPath(), "Spherewright", "autosave-coordinator", Guid.NewGuid().ToString("N"));
         internal string Runtime => Path.Combine(_root, "runtime");
         internal string Handoff => Path.Combine(_root, "handoff");
+        internal string CreationMarkerPath => Path.Combine(Handoff, "flight-checkpoint-creation.pending.json");
         private string JournalId => GameplayJournalIdentity.HashOwnedSaveIdentity(Identity);
         internal string CandidatePath => GameSave.SavePath(GameSave.AutoSave0);
         internal string PrimaryPath => GameSave.SavePath(Identity);

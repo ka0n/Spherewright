@@ -52,6 +52,9 @@ internal sealed partial class OwnedWorldResumeCoordinator
                 invalid.NativeFirstFailure = VoyagerReturnOnlyContinuationPolicy.RequestFailure(request);
             return GameCallResult<PreparedOwnedWorldResumePlan>.Failed(invalid);
         }
+        if (request.RecoveryMode == OwnedWorldResumeModes.Default && GetDefaultResumeCreationBlocker() is { } defaultBlocker)
+            return GameCallResult<PreparedOwnedWorldResumePlan>.Failed(defaultBlocker);
+
         var readinessError = TestWorldCoordinator.ValidateMainMenuReady();
         if (readinessError is not null)
         {
@@ -292,13 +295,26 @@ internal sealed partial class OwnedWorldResumeCoordinator
         });
     }
 
+    private BridgeError? GetDefaultResumeCreationBlocker()
+    {
+        if (_sessions.GetCheckpointCreationBlocker(CheckpointCreationOperation.OtherResume) is not { } blocker)
+            return null;
+
+        return BridgeError.Create(blocker.Code,
+            "Default resume requires a primary resave, which the pending checkpoint creation fence blocks.",
+            false, $"Prepare {OwnedWorldResumeModes.OpenSavedPrimary} for the independently authorized exact protected primary. {blocker.Recovery}");
+    }
+
     private BridgeError? GetCheckpointCreationResumeBlocker(OwnedWorldResumePlanPayload payload)
     {
-        var protectedPrimary = payload.ResumeSource == OwnedWorldResumeSourceKind.OwnedPrimary
-            && !payload.RemoteContinuation && (payload.Request.RecoveryMode == OwnedWorldResumeModes.Default
-                || payload.Request.RecoveryMode == OwnedWorldResumeModes.OpenSavedPrimary);
+        if (payload.Request.RecoveryMode == OwnedWorldResumeModes.Default)
+            return GetDefaultResumeCreationBlocker();
+
+        var protectedPrimaryOpening = payload.Request.RecoveryMode == OwnedWorldResumeModes.OpenSavedPrimary
+            && payload.ResumeSource == OwnedWorldResumeSourceKind.OwnedPrimary
+            && !payload.RemoteContinuation;
         return _sessions.GetCheckpointCreationBlocker(
-            protectedPrimary ? CheckpointCreationOperation.ProtectedPrimaryResume : CheckpointCreationOperation.OtherResume,
+            protectedPrimaryOpening ? CheckpointCreationOperation.ProtectedPrimaryResume : CheckpointCreationOperation.OtherResume,
             payload.Ticket.OwnedSaveName);
     }
 
